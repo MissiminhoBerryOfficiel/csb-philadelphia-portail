@@ -2,8 +2,8 @@ import React, { useState, useEffect } from 'react';
 import {
   LogOut, Users, BookOpen, FileText, Lock, Unlock, Mail, CheckCircle2,
   AlertCircle, Printer, UserPlus, PlusCircle, Save, Trash2, Edit3,
-  ShieldCheck, Search, GraduationCap, ArrowLeft, Wallet, Receipt,
-  BarChart3, Calendar, Sliders,
+  ShieldCheck, GraduationCap, ArrowLeft, Wallet, Receipt,
+  BarChart3, Calendar, Sliders, Download, RefreshCw,
 } from 'lucide-react';
 import axios from 'axios';
 import api from './services/api';
@@ -20,7 +20,7 @@ interface User {
     subject: {
       id: string;
       name: string;
-      class: { id: string; name: string };
+      class: { id: string; name: string; cycle?: 'PRIMAIRE' | 'SECONDAIRE' };
     };
   }[];
 }
@@ -137,11 +137,21 @@ interface ParentBulletinData {
     devoir2: number;
     moyTrim: number;
     moyCoef: number;
+    rang?: string;
     appreciation: string;
   }[];
   totalCoef: number;
   totalMoyCoef: number;
   moyenneTrimestrielle: number;
+  rangGeneral?: string;
+  forteMoyenne?: number;
+  faibleMoyenne?: number;
+  moyT1?: number;
+  moyT2?: number;
+  moyAnnuelle?: number;
+  rangAnnuel?: string;
+  forteMoyAnnuelle?: number;
+  faibleMoyAnnuelle?: number;
 }
 
 const ACADEMIC_YEARS = ['2026-2027', '2027-2028', '2028-2029', '2029-2030'];
@@ -161,6 +171,61 @@ const sortSubjectsOfficial = <T extends { code?: string; name: string }>(list: T
     return idxA - idxB;
   });
 };
+
+// Formatage intelligent du code classe pour le matricule (ex: "6ème" -> "6e", "1ère A2" -> "1A2", "CI" -> "CI")
+const formatClassShortCode = (className: string): string => {
+  const clean = className
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim();
+  if (/^6/i.test(clean)) return clean.replace(/6eme/i, '6e').replace(/\s+/g, '');
+  if (/^5/i.test(clean)) return clean.replace(/5eme/i, '5e').replace(/\s+/g, '');
+  if (/^4/i.test(clean)) return clean.replace(/4eme/i, '4e').replace(/\s+/g, '');
+  if (/^3/i.test(clean)) return clean.replace(/3eme/i, '3e').replace(/\s+/g, '');
+  if (/^2/i.test(clean)) return clean.replace(/2nde|2de|seconde/i, '2nde').replace(/\s+/g, '');
+  if (/^1/i.test(clean)) return clean.replace(/1ere|premiere/i, '1').replace(/\s+/g, '');
+  if (/^t/i.test(clean)) return clean.replace(/terminale|tle/i, 'T').replace(/\s+/g, '');
+  return clean.replace(/\s+/g, '').toUpperCase();
+};
+
+// Génération automatique du matricule : PHIL26S-6e-001 (Secondaire) ou PHIL26P-CI-001 (Primaire)
+const generateAutoMatricule = (cls: SchoolClass | undefined, yearStr: string): string => {
+  if (!cls) return '';
+  const yearShort = yearStr.slice(2, 4) || '26';
+  const cycleLetter = cls.cycle === 'PRIMAIRE' ? 'P' : 'S';
+  const classCode = formatClassShortCode(cls.name);
+  const prefix = `PHIL${yearShort}${cycleLetter}-${classCode}-`;
+
+  let maxNum = 0;
+  cls.students.forEach((st) => {
+    const match = st.matricule.match(/(\d+)$/);
+    if (match) {
+      const n = parseInt(match[1], 10);
+      if (n > maxNum) maxNum = n;
+    }
+  });
+  const nextSeq = String(Math.max(maxNum, cls.students.length) + 1).padStart(3, '0');
+  return `${prefix}${nextSeq}`;
+};
+
+// Filigrane diagonal "CSB PHILADELPHIA" répété sur le bulletin
+const WatermarkOverlay: React.FC = () => (
+  <div
+    aria-hidden="true"
+    className="pointer-events-none select-none absolute inset-0 overflow-hidden z-0 flex flex-col justify-around opacity-[0.07]"
+  >
+    {Array.from({ length: 9 }).map((_, rowIdx) => (
+      <div
+        key={rowIdx}
+        className="whitespace-nowrap text-[18px] font-black tracking-[0.25em] text-[#0f294a] -rotate-24 flex justify-around"
+      >
+        <span>CSB PHILADELPHIA</span>
+        <span>CSB PHILADELPHIA</span>
+        <span>CSB PHILADELPHIA</span>
+      </div>
+    ))}
+  </div>
+);
 
 export function App() {
   const [user, setUser] = useState<User | null>(null);
@@ -199,6 +264,24 @@ export function App() {
   const [gender, setGender] = useState('F');
   const [isRepeating, setIsRepeating] = useState(false);
 
+  // Champs complémentaires du Bulletin Officiel (Bilan, Conseil des Profs, Chef d'établissement)
+  const [bulletinRank, setBulletinRank] = useState('1er');
+  const [forteMoyClasse, setForteMoyClasse] = useState('');
+  const [faibleMoyClasse, setFaibleMoyClasse] = useState('');
+  const [moyT1Val, setMoyT1Val] = useState('');
+  const [moyT2Val, setMoyT2Val] = useState('');
+  const [rangAnnuelVal, setRangAnnuelVal] = useState('');
+  const [forteMoyAnnuelleVal, setForteMoyAnnuelleVal] = useState('');
+  const [faibleMoyAnnuelleVal, setFaibleMoyAnnuelleVal] = useState('');
+  const [councilDecisions, setCouncilDecisions] = useState({
+    tableauHonneur: false,
+    encouragements: false,
+    felicitation: false,
+    blame: false,
+    exclu: false,
+  });
+  const [principalAppreciation, setPrincipalAppreciation] = useState('');
+
   const [accountingData, setAccountingData] = useState<AccountingOverview | null>(null);
   const [cycleFilter, setCycleFilter] = useState<'ALL' | 'PRIMAIRE' | 'SECONDAIRE'>('ALL');
   const [searchAccounting, setSearchAccounting] = useState('');
@@ -222,10 +305,12 @@ export function App() {
   const [expReference, setExpReference] = useState('');
   const [expDate, setExpDate] = useState(new Date().toISOString().split('T')[0]);
 
-  // Gestion personnel + modification + attribution classes/matières
+  // Gestion personnel + modification + attribution classes/matières (Primaire & Secondaire)
   const [staffList, setStaffList] = useState<User[]>([]);
+  const [staffFilter, setStaffFilter] = useState<'ALL' | 'PRIMAIRE' | 'SECONDAIRE' | 'ADMIN'>('ALL');
   const [editingStaffId, setEditingStaffId] = useState<string | null>(null);
   const [staffName, setStaffName] = useState('');
+  const [staffTeacherCycle, setStaffTeacherCycle] = useState<'PRIMAIRE' | 'SECONDAIRE'>('SECONDAIRE');
   const [staffEmail, setStaffEmail] = useState('');
   const [staffPassword, setStaffPassword] = useState('');
   const [staffRole, setStaffRole] = useState<'TEACHER' | 'SECRETARY' | 'ACCOUNTANT' | 'ADMIN'>('TEACHER');
@@ -252,41 +337,7 @@ export function App() {
 
   const loadClasses = async (yr = selectedYear) => {
     try {
-      const res = await api.get(`/academic/classes?year=${encodeURIComponent(yr)}`);
-      const sortedClasses: SchoolClass[] = res.data.map((c: SchoolClass) => ({
-        ...c,
-        subjects: sortSubjectsOfficial(c.subjects || []),
-      }));
-      setClasses(sortedClasses);
-
-      if (sortedClasses.length > 0) {
-        const targetClass = sortedClasses.find((c) => c.id === selectedClassId) || sortedClasses[0];
-        setSelectedClassId(targetClass.id);
-        if (!feeClassId) {
-          setFeeClassId(targetClass.id);
-          setFeeCycle(targetClass.cycle || 'SECONDAIRE');
-          setFeeInscription(String(targetClass.inscriptionFee || 0));
-          setFeeTuition(String(targetClass.tuitionFee || 0));
-        }
-        if (targetClass.students.length > 0) {
-          const targetStud = targetClass.students.find((s) => s.id === selectedStudentId) || targetClass.students[0];
-          setSelectedStudentId(targetStud.id);
-        } else {
-          setSelectedStudentId('');
-        }
-      } else {
-        setSelectedClassId('');
-        setSelectedStudentId('');
-      }
-    } catch (e) {
-      console.error(e);
-    }
-  };
-
-  const loadAccounting = async (yr = selectedYear) => {
-    if (!user || user.role === 'TEACHER') return;
-    try {
-      const res = await api.get(`/accounting/overview?year=${encodeURIComponent(yr)}`);
+      const res = await api.get(`/academic/classes?year=${encodeURIComponent(yr)}`); const sortedClasses: SchoolClass[] = res.data.map((c: SchoolClass) => ({ ...c, subjects: sortSubjectsOfficial(c.subjects \vert{}\vert{} []), })); setClasses(sortedClasses);  if (sortedClasses.length > 0) { const targetClass = sortedClasses.find((c) => c.id === selectedClassId) \vert{}\vert{} sortedClasses[0]; setSelectedClassId(targetClass.id); if (!feeClassId) { setFeeClassId(targetClass.id); setFeeCycle(targetClass.cycle \vert{}\vert{} 'SECONDAIRE'); setFeeInscription(String(targetClass.inscriptionFee \vert{}\vert{} 0)); setFeeTuition(String(targetClass.tuitionFee \vert{}\vert{} 0)); } if (targetClass.students.length > 0) { const targetStud = targetClass.students.find((s) => s.id === selectedStudentId) \vert{}\vert{} targetClass.students[0]; setSelectedStudentId(targetStud.id); } else { setSelectedStudentId(''); } } else { setSelectedClassId(''); setSelectedStudentId(''); } } catch (e) { console.error(e); } };  const loadAccounting = async (yr = selectedYear) => { if (!user \vert{}\vert{} user.role === 'TEACHER') return; try { const res = await api.get(`/accounting/overview?year=${encodeURIComponent(yr)}`);
       setAccountingData(res.data);
       if (res.data.classes?.length > 0) {
         const cls = res.data.classes.find((c: SchoolClass) => c.id === feeClassId) || res.data.classes[0];
@@ -322,6 +373,13 @@ export function App() {
 
   const currentClass = classes.find((c) => c.id === selectedClassId);
   const currentStudent = currentClass?.students.find((s) => s.id === selectedStudentId);
+
+  // Mise à jour automatique du numéro matricule quand on change de classe ou d'année (hors mode édition)
+  useEffect(() => {
+    if (!editingStudentId && currentClass) {
+      setMatricule(generateAutoMatricule(currentClass, selectedYear));
+    }
+  }, [selectedClassId, selectedYear, classes, editingStudentId]);
 
   const loadStudentGrades = async (studId: string, trim: 'T1' | 'T2' | 'T3') => {
     if (!studId || !currentClass) return;
@@ -439,8 +497,7 @@ export function App() {
     setError('');
     setSuccessMsg('');
     try {
-      await api.delete(`/academic/classes/${cls.id}`);
-      setSuccessMsg(`Classe "${cls.name}" supprimée avec succès.`);
+      await api.delete(`/academic/classes/${cls.id}`); setSuccessMsg(`Classe "${cls.name}" supprimée avec succès.`);
       setSelectedClassId('');
       await loadClasses(selectedYear);
       await loadAccounting(selectedYear);
@@ -455,44 +512,12 @@ export function App() {
     setSuccessMsg('');
     try {
       await api.post(`/academic/classes/${currentClass.id}/reset-coefs`);
-      setSuccessMsg(`Tous les coefficients de la classe ${currentClass.name} ont été remis à 0 !`);
-      await loadClasses(selectedYear);
-    } catch {
-      // Secours local immédiat même avant redéploiement backend
-      setGradesMap((prev) => {
-        const next: Record<string, GradeRecord> = {};
-        Object.keys(prev).forEach((k) => {
-          next[k] = { ...prev[k], coefficient: 0 };
+      setSuccessMsg(`Tous les coefficients de la classe ${currentClass.name} ont été remis à 0 !`); await loadClasses(selectedYear); } catch { setGradesMap((prev) => { const next: Record<string, GradeRecord> = {}; Object.keys(prev).forEach((k) => { next[k] = { ...prev[k], coefficient: 0 }; }); return next; }); setSuccessMsg('Coefficients remis à 0 à l’écran.'); } };  const handleInscribeOrUpdateStudent = async (e: React.FormEvent) => { e.preventDefault(); setError(''); setSuccessMsg(''); if (!selectedClassId) { setError('Veuillez choisir une classe.'); return; } const finalMatricule = matricule.trim() \vert{}\vert{} generateAutoMatricule(currentClass, selectedYear); try { if (editingStudentId) { const res = await api.put(`/academic/students/${editingStudentId}`, {
+          matricule: finalMatricule, lastName, firstName, birthDate, gender, isRepeating,
         });
-        return next;
-      });
-      setSuccessMsg('Coefficients remis à 0 à l’écran.');
-    }
-  };
-
-  const handleInscribeOrUpdateStudent = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError('');
-    setSuccessMsg('');
-    if (!selectedClassId) {
-      setError('Veuillez choisir une classe.');
-      return;
-    }
-    try {
-      if (editingStudentId) {
-        const res = await api.put(`/academic/students/${editingStudentId}`, {
-          matricule, lastName, firstName, birthDate, gender, isRepeating,
-        });
-        setSuccessMsg(`Informations de ${res.data.lastName} ${res.data.firstName} mises à jour !`);
-        setEditingStudentId(null);
-      } else {
-        const res = await api.post('/academic/students', {
-          matricule, lastName, firstName, birthDate, gender, isRepeating, classId: selectedClassId,
-        });
-        setSuccessMsg(`Élève ${res.data.lastName} ${res.data.firstName} inscrit avec succès (${selectedYear}) !`);
+        setSuccessMsg(`Informations de ${res.data.lastName} ${res.data.firstName} mises à jour !`); setEditingStudentId(null); } else { const res = await api.post('/academic/students', { matricule: finalMatricule, lastName, firstName, birthDate, gender, isRepeating, classId: selectedClassId, }); setSuccessMsg(`Élève ${res.data.lastName} ${res.data.firstName} (${finalMatricule}) inscrit avec succès (${selectedYear}) !`);
         setSelectedStudentId(res.data.id);
       }
-      setMatricule('');
       setLastName('');
       setFirstName('');
       setIsRepeating(false);
@@ -514,10 +539,8 @@ export function App() {
   };
 
   const handleDeleteStudent = async (st: Student) => {
-    if (!window.confirm(`Voulez-vous vraiment supprimer l'élève ${st.lastName} ${st.firstName} ?`)) return;
-    try {
-      await api.delete(`/academic/students/${st.id}`);
-      setSuccessMsg(`Élève ${st.lastName} ${st.firstName} supprimé.`);
+    if (!window.confirm(`Voulez-vous vraiment supprimer l'élève ${st.lastName} ${st.firstName} ?`)) return; try { await api.delete(`/academic/students/${st.id}`);
+      setSuccessMsg(`Élève ${st.lastName}${st.firstName} supprimé.`);
       await loadClasses(selectedYear);
       await loadAccounting(selectedYear);
     } catch {
@@ -531,41 +554,88 @@ export function App() {
     setError('');
     setSuccessMsg('');
     try {
-      await api.put(`/accounting/classes/${feeClassId}/fees`, {
-        cycle: feeCycle,
-        inscriptionFee: Number(feeInscription) || 0,
-        tuitionFee: Number(feeTuition) || 0,
-      });
-      setSuccessMsg('Tarifs et cycle de la classe enregistrés !');
-      await loadClasses(selectedYear);
-      await loadAccounting(selectedYear);
-    } catch {
-      setError('Veuillez vérifier que le serveur backend est bien redéployé sur Render.');
-    }
-  };
-
-  const handleRecordPayment = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!payStudentId || !payAmount) return;
-    setError('');
-    setSuccessMsg('');
-    try {
-      const res = await api.post('/accounting/payments', {
-        studentId: payStudentId,
-        yearName: selectedYear,
-        amount: Number(payAmount),
+      await api.put(`/accounting/classes/${feeClassId}/fees`, { cycle: feeCycle, inscriptionFee: Number(feeInscription) \vert{}\vert{} 0, tuitionFee: Number(feeTuition) \vert{}\vert{} 0, }); setSuccessMsg('Tarifs et cycle de la classe enregistrés !'); await loadClasses(selectedYear); await loadAccounting(selectedYear); } catch { setError('Veuillez vérifier que le serveur backend est bien redéployé sur Render.'); } };  const handleRecordPayment = async (e: React.FormEvent) => { e.preventDefault(); if (!payStudentId \vert{}\vert{} !payAmount) return; setError(''); setSuccessMsg(''); try { const res = await api.post('/accounting/payments', { studentId: payStudentId, yearName: selectedYear, amount: Number(payAmount), paymentType: payType, paymentMethod: payMethod, note: payNote, }); // Enrichissement des infos élève/solde pour l'impression et le téléchargement du reçu const stInfo = allAccountingStudents.find((s) => s.id === payStudentId); const amountNum = Number(payAmount); const enrichedReceipt = { ...res.data, receiptNumber: res.data.receiptNumber \vert{}\vert{} `REC-${Date.now().toString().slice(-6)}`,
+        paidAt: res.data.paidAt || new Date().toISOString(),
+        amount: amountNum,
         paymentType: payType,
         paymentMethod: payMethod,
-        note: payNote,
-      });
-      setPrintedReceipt(res.data);
+        student: res.data.student || (stInfo ? {
+          lastName: stInfo.lastName,
+          firstName: stInfo.firstName,
+          matricule: stInfo.matricule,
+          class: { name: stInfo.className, cycle: stInfo.cycle },
+        } : undefined),
+        totalDue: stInfo ? stInfo.due : amountNum,
+        totalPaidAfter: stInfo ? stInfo.paid + amountNum : amountNum,
+        remainingAfter: stInfo ? Math.max(0, stInfo.remaining - amountNum) : 0,
+      };
+      setPrintedReceipt(enrichedReceipt);
       setPayAmount('');
       setPayNote('');
-      setSuccessMsg(`Versement de ${Number(payAmount).toLocaleString()} FCFA enregistré !`);
+      setSuccessMsg(`Versement de ${amountNum.toLocaleString()} FCFA enregistré ! Reçu prêt à imprimer ou télécharger.`);
       await loadAccounting(selectedYear);
     } catch {
       setError("Erreur lors de l'enregistrement du paiement.");
     }
+  };
+
+  // Téléchargement direct d'un reçu officiel prêt à imprimer/enregistrer en PDF
+  const handleDownloadReceiptFile = (rec: any) => {
+    const htmlContent = `<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <title>Reçu_${rec.receiptNumber}</title>
+  <style>
+    body { font-family: Arial, sans-serif; padding: 30px; color: #000; }
+    .box { max-width: 680px; margin: auto; border: 2px solid #000; padding: 20px; }
+    .header { display: flex; justify-content: space-between; border-bottom: 2px solid #000; padding-bottom: 10px; margin-bottom: 15px; }
+    .title { font-size: 16px; font-weight: bold; text-transform: uppercase; }
+    .badge { border: 1px solid #000; padding: 6px 10px; font-weight: bold; background: #f1f5f9; }
+    table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 13px; }
+    th, td { border: 1px solid #000; padding: 8px; text-align: left; }
+    .right { text-align: right; }
+    .footer { display: flex; justify-content: space-between; margin-top: 30px; font-size: 12px; }
+  </style>
+</head>
+<body onload="window.print()">
+  <div class="box">
+    <div class="header">
+      <div>
+        <div style="font-size:11px;font-weight:bold;">RÉPUBLIQUE DU BÉNIN</div>
+        <div class="title">COMPLEXE SCOLAIRE BILINGUE PHILADELPHIA</div>
+        <div style="font-size:11px;">Sis à Golo-Lohoussa (Abomey-Calavi) — 09 BP : 238 Cotonou</div>
+        <div style="font-size:11px;">Tél : 01 97 95 75 63 / 01 61 31 99 68 • philavin2@gmail.com</div>
+      </div>
+      <div class="badge">REÇU N° ${rec.receiptNumber}<br/><span style="font-size:11px;">Année : ${selectedYear}</span></div>
+    </div>
+    <p><strong>Date :</strong> ${new Date(rec.paidAt || Date.now()).toLocaleDateString('fr-FR')}</p>
+    <p><strong>Élève :</strong> ${rec.student?.lastName || ''} ${rec.student?.firstName \vert{}\vert{} ''} &nbsp;\vert{}&nbsp; <strong>Matricule :</strong> ${rec.student?.matricule || ''}</p>
+    <p><strong>Classe :</strong> ${rec.student?.class?.name || ''} &nbsp;|&nbsp; <strong>Mode de paiement :</strong> ${rec.paymentMethod}</p>
+    <table>
+      <thead>
+        <tr><th>Désignation / Tranche</th><th class="right">Montant Versé</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>${rec.paymentType}</td><td class="right"><strong>${Number(rec.amount).toLocaleString()} FCFA</strong></td></tr>${rec.totalDue !== undefined ? `<tr><td>Total Scolarité + Inscription</td><td class="right">${Number(rec.totalDue).toLocaleString()} FCFA</td></tr>` : ''}
+        ${rec.totalPaidAfter !== undefined ? `<tr><td>Total Cumulé Payé</td><td class="right">${Number(rec.totalPaidAfter).toLocaleString()} FCFA</td></tr>` : ''}
+        ${rec.remainingAfter !== undefined ? `<tr><td><strong>Reste à Payer</strong></td><td class="right"><strong>${Number(rec.remainingAfter).toLocaleString()} FCFA</strong></td></tr>` : ''}
+      </tbody>
+    </table>
+    <div class="footer">
+      <div>Signature du Parent / Élève</div>
+      <div><strong>La Comptabilité / Direction CSB PHILADELPHIA</strong></div>
+    </div>
+  </div>
+</body>
+</html>`;
+    const blob = new Blob([htmlContent], { type: 'text/html;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `Recu_${rec.receiptNumber}_${rec.student?.lastName || 'Eleve'}.html`;
+    a.click();
+    URL.revokeObjectURL(url);
   };
 
   const handleRecordExpense = async (e: React.FormEvent) => {
@@ -598,22 +668,8 @@ export function App() {
   const handleDeleteExpense = async (id: string) => {
     if (!window.confirm('Supprimer cette dépense des Frais Généraux ?')) return;
     try {
-      await api.delete(`/accounting/expenses/${id}`);
-      setSuccessMsg('Dépense supprimée.');
-      await loadAccounting(selectedYear);
-    } catch {
-      setError('Suppression non autorisée.');
-    }
-  };
-
-  const handleCreateOrUpdateStaff = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError('');
-    setSuccessMsg('');
-    try {
-      if (editingStaffId) {
-        const res = await api.put(`/academic/staff/${editingStaffId}`, {
-          fullName: staffName,
+      await api.delete(`/accounting/expenses/${id}`); setSuccessMsg('Dépense supprimée.'); await loadAccounting(selectedYear); } catch { setError('Suppression non autorisée.'); } };  const handleCreateOrUpdateStaff = async (e: React.FormEvent) => { e.preventDefault(); setError(''); setSuccessMsg(''); // Ajoute le repère [PRIMAIRE] ou [SECONDAIRE] dans le libellé enseignant si non déjà présent const cleanBaseName = staffName.replace(/^\[(PRIMAIRE\vert{}SECONDAIRE)\]\s*/i, '').trim(); const formattedFullName = staffRole === 'TEACHER' ? `[${staffTeacherCycle}] ${cleanBaseName}` : cleanBaseName;  try { if (editingStaffId) { const res = await api.put(`/academic/staff/${editingStaffId}`, {
+          fullName: formattedFullName,
           email: staffEmail,
           password: staffPassword,
           role: staffRole,
@@ -623,47 +679,13 @@ export function App() {
         setEditingStaffId(null);
       } else {
         const res = await api.post('/academic/staff', {
-          fullName: staffName,
+          fullName: formattedFullName,
           email: staffEmail,
           password: staffPassword,
           role: staffRole,
           phone: staffPhone,
         });
-        setSuccessMsg(`Compte créé pour ${res.data.fullName} (${res.data.email}) !`);
-      }
-      setStaffName('');
-      setStaffEmail('');
-      setStaffPassword('');
-      setStaffPhone('');
-      await loadStaff();
-    } catch (err: unknown) {
-      if (axios.isAxiosError(err)) setError(err.response?.data?.message || 'Erreur lors de la sauvegarde.');
-    }
-  };
-
-  const startEditStaff = (member: User) => {
-    setEditingStaffId(member.id);
-    setStaffName(member.fullName);
-    setStaffEmail(member.email);
-    setStaffPassword('');
-    setStaffRole(member.role === 'SUPER_ADMIN' ? 'ADMIN' : member.role);
-    setStaffPhone(member.phone || '');
-    setError('');
-    setSuccessMsg('');
-  };
-
-  const openAssignClassesModal = (member: User) => {
-    setAssigningTeacher(member);
-    const existingIds = (member.subjectsTaught || []).map((st) => st.subjectId);
-    setSelectedSubjectIds(existingIds);
-  };
-
-  const handleSaveTeacherAssignments = async () => {
-    if (!assigningTeacher) return;
-    setError('');
-    setSuccessMsg('');
-    try {
-      await api.post(`/academic/staff/${assigningTeacher.id}/assignments`, {
+        setSuccessMsg(`Compte créé pour ${res.data.fullName} (${res.data.email}) !`); } setStaffName(''); setStaffEmail(''); setStaffPassword(''); setStaffPhone(''); await loadStaff(); } catch (err: unknown) { if (axios.isAxiosError(err)) setError(err.response?.data?.message \vert{}\vert{} 'Erreur lors de la sauvegarde.'); } };  const startEditStaff = (member: User) => { setEditingStaffId(member.id); const isPrim = /^\[PRIMAIRE\]/i.test(member.fullName); setStaffTeacherCycle(isPrim ? 'PRIMAIRE' : 'SECONDAIRE'); setStaffName(member.fullName.replace(/^\[(PRIMAIRE\vert{}SECONDAIRE)\]\s*/i, '')); setStaffEmail(member.email); setStaffPassword(''); setStaffRole(member.role === 'SUPER_ADMIN' ? 'ADMIN' : member.role); setStaffPhone(member.phone \vert{}\vert{} ''); setError(''); setSuccessMsg(''); };  const openAssignClassesModal = (member: User) => { setAssigningTeacher(member); const existingIds = (member.subjectsTaught \vert{}\vert{} []).map((st) => st.subjectId); setSelectedSubjectIds(existingIds); };  const handleSaveTeacherAssignments = async () => { if (!assigningTeacher) return; setError(''); setSuccessMsg(''); try { await api.post(`/academic/staff/${assigningTeacher.id}/assignments`, {
         subjectIds: selectedSubjectIds,
       });
       setSuccessMsg(`Classes et matières enregistrées pour ${assigningTeacher.fullName} !`);
@@ -677,8 +699,7 @@ export function App() {
   const handleDeleteStaff = async (member: User) => {
     if (!window.confirm(`Supprimer l'accès de ${member.fullName} ?`)) return;
     try {
-      await api.delete(`/academic/staff/${member.id}`);
-      setSuccessMsg(`Accès de ${member.fullName} supprimé.`);
+      await api.delete(`/academic/staff/${member.id}`); setSuccessMsg(`Accès de ${member.fullName} supprimé.`);
       await loadStaff();
     } catch {
       setError('Impossible de supprimer ce compte.');
@@ -732,12 +753,66 @@ export function App() {
   const unlockGradeRow = async (gradeId?: string) => {
     if (!gradeId) return;
     try {
-      await api.post(`/academic/grades/unlock/${gradeId}`);
-      setSuccessMsg('Note déverrouillée par la Direction.');
-      if (selectedStudentId) await loadStudentGrades(selectedStudentId, trimester);
-    } catch {
-      setError('Action réservée à la Direction.');
-    }
+      await api.post(`/academic/grades/unlock/${gradeId}`); setSuccessMsg('Note déverrouillée par la Direction.'); if (selectedStudentId) await loadStudentGrades(selectedStudentId, trimester); } catch { setError('Action réservée à la Direction.'); } };  // Rendu réutilisable du Bulletin Officiel conforme à la maquette officielle (photo 4) const renderOfficialBulletinSheet = (opts: { studentLastName: string; studentFirstName: string; studentMatricule: string; isRepeatingStudent: boolean; className: string; classSize: number; trim: 'T1' \vert{} 'T2' \vert{} 'T3'; rows: { id: string; name: string; coefficient: number; interrogation: number; devoir1: number; devoir2: number; moyTrim: number; moyCoef: number; rang?: string; appreciation: string; }[]; tCoef: number; tMoyCoef: number; moyTrimestrielle: number; rangGen?: string; forteMoy?: string \vert{} number; faibleMoy?: string \vert{} number; moyT1?: string \vert{} number; moyT2?: string \vert{} number; moyAnn?: string \vert{} number; rangAnn?: string; forteMoyAnn?: string \vert{} number; faibleMoyAnn?: string \vert{} number; }) => { const trimLabel = opts.trim === 'T1' ? '1er TRIMESTRE' : opts.trim === 'T2' ? '2ème TRIMESTRE' : '3ème TRIMESTRE';  return ( <div className="relative bg-white max-w-4xl mx-auto p-5 border-2 border-black text-black font-sans text-xs shadow-lg overflow-hidden"> <WatermarkOverlay />  <div className="relative z-10"> {/* En-tête officiel */} <div className="grid grid-cols-12 border-b-2 border-black pb-2.5 mb-2.5 items-center"> <div className="col-span-8 flex items-start gap-3 border-r border-black pr-3"> <img src="/logo-csb.png" alt="Logo" className="w-16 h-16 object-contain border border-slate-300 bg-white" /> <div className="text-center flex-1 leading-tight"> <p className="font-bold text-[10px] uppercase">REPUBLIQUE DU BENIN</p> <p className="font-extrabold text-[12px] uppercase">COMPLEXE SCOLAIRE BILINGUE PHILADELPHIA</p> <p className="italic text-[10px]">Sis à Golo-Lohoussa (Abomey-Calavi)</p> <p className="text-[10px] font-medium mt-0.5">09 BP : 238 Cotonou</p> <p className="text-[10px]">Tél : 01 97 95 75 63 / 01 61 31 99 68</p> <p className="text-[10px] underline">e-mail : philavin2@gmail.com</p> </div> </div> <div className="col-span-4 pl-3 text-center"> <div className="border border-black py-1.5 px-2 font-extrabold text-xs uppercase bg-slate-100/90"> BULLETIN DE NOTES </div> <div className="mt-3 text-[11px] font-bold"> Année scolaire : <span className="underline">{selectedYear}</span> </div> </div> </div>  {/* Bloc Identification Élève conforme à la photo 4 */} <div className="space-y-1.5 mb-2.5 text-[11px]"> <div className="flex flex-wrap justify-between items-center gap-2"> <span> Nom et Prénoms :{' '} <strong className="uppercase">{opts.studentLastName} {opts.studentFirstName}</strong> </span> <span> Matricule : <strong>{opts.studentMatricule}</strong> </span> </div>  <div className="flex items-center gap-6"> <span className="font-semibold">Redoublant (e) :</span> <span className="inline-flex items-center gap-1.5 font-bold"> OUI{' '} <span className="inline-flex items-center justify-center w-4 h-4 border border-black text-[10px] font-extrabold"> {opts.isRepeatingStudent ? 'X' : ''} </span> </span> <span className="inline-flex items-center gap-1.5 font-bold"> NON{' '} <span className="inline-flex items-center justify-center w-4 h-4 border border-black text-[10px] font-extrabold"> {!opts.isRepeatingStudent ? 'X' : ''} </span> </span> </div>  <div className="flex items-center justify-between font-semibold pt-0.5"> <div className="flex items-center gap-10"> <span>Classe : <strong>{opts.className}</strong></span> <span>Effectif : <strong>{opts.classSize}</strong></span> </div> <span className="uppercase font-extrabold tracking-wide pr-2">{trimLabel}</span> </div> </div>  {/* Tableau des notes avec colonne RANG incluse */} <table className="w-full border-collapse border border-black text-[10.5px]"> <thead> <tr className="bg-slate-100/90 font-bold text-center"> <th className="border border-black p-1.5 text-left w-40">DISCIPLINES</th> <th className="border border-black p-1 w-9">COEF</th> <th className="border border-black p-1 w-12">Moy. Des Inter</th> <th className="border border-black p-1 w-10">Dev 1</th> <th className="border border-black p-1 w-10">Dev 2</th> <th className="border border-black p-1 w-12">Moy Trim</th> <th className="border border-black p-1 w-12">Moy Coef</th> <th className="border border-black p-1 w-10">RANG</th> <th className="border border-black p-1">App. des Prof</th> </tr> </thead> <tbody> {opts.rows.map((row) => ( <tr key={row.id} className="text-center"> <td className="border border-black px-1.5 py-1 text-left font-semibold">{row.name}</td> <td className="border border-black p-1 font-bold">{row.coefficient}</td> <td className="border border-black p-1">{row.interrogation.toFixed(2)}</td> <td className="border border-black p-1">{row.devoir1.toFixed(2)}</td> <td className="border border-black p-1">{row.devoir2.toFixed(2)}</td> <td className="border border-black p-1 font-bold">{row.moyTrim.toFixed(2)}</td> <td className="border border-black p-1 font-bold">{row.moyCoef.toFixed(2)}</td> <td className="border border-black p-1 font-semibold">{row.rang \vert{}\vert{} '-'}</td> <td className="border border-black px-1.5 py-1 text-left italic">{row.appreciation}</td> </tr> ))} <tr className="font-extrabold bg-slate-100/90 text-center"> <td className="border border-black px-1.5 py-1 text-left">TOTAL</td> <td className="border border-black p-1">{opts.tCoef}</td> <td className="border border-black p-1 bg-slate-200/70" colSpan={4}></td> <td className="border border-black p-1">{opts.tMoyCoef}</td> <td className="border border-black p-1 bg-slate-200/70" colSpan={2}></td> </tr> </tbody> </table>  {/* Moyenne Trimestrielle */} <div className="border-x border-b border-black px-2 py-1.5 flex justify-between font-extrabold text-xs bg-slate-50/90"> <span>Moyenne Trimestrielle</span> <span>{opts.moyTrimestrielle.toFixed(2)} / 20</span> </div>  {/* BILAN DU TRIMESTRE */} <div className="border-x border-b border-black grid grid-cols-12 text-[10.5px]"> <div className="col-span-3 border-r border-black p-2 flex items-center justify-center font-extrabold uppercase text-center"> BILAN DU TRIMESTRE </div> <div className="col-span-9 p-2 space-y-1"> <div className="flex justify-between"> <span>Moyenne du trimestre :</span> <strong>{opts.moyTrimestrielle.toFixed(2)} / 20</strong> </div> <div className="flex justify-between"> <span>Rang :</span> <strong>{opts.rangGen \vert{}\vert{} '........'}</strong> </div> <div className="flex justify-between"> <span>Fort moy. de la classe :</span> <strong>{opts.forteMoy !== '' && opts.forteMoy !== undefined ? `${opts.forteMoy} / 20` : '........'}</strong>
+              </div>
+              <div className="flex justify-between">
+                <span>Faible moy. de la classe :</span>
+                <strong>{opts.faibleMoy !== '' && opts.faibleMoy !== undefined ? `${opts.faibleMoy} / 20` : '........'}</strong> </div> </div> </div>  {/* BILAN ANNUEL : Affiché UNIQUEMENT au 3ème Trimestre (masqué au 1er et 2ème) */} {opts.trim === 'T3' && ( <div className="border-x border-b border-black grid grid-cols-12 text-[10.5px]"> <div className="col-span-3 border-r border-black p-2 flex items-center justify-center font-extrabold uppercase text-center"> BILAN ANNUEL </div> <div className="col-span-5 border-r border-black p-2 space-y-1"> <div className="flex justify-between"> <span>Moy. 1er Trime. :</span> <strong>{opts.moyT1 !== '' && opts.moyT1 !== undefined ? opts.moyT1 : '........'}</strong> </div> <div className="flex justify-between"> <span>Moy. 2ème Trime. :</span> <strong>{opts.moyT2 !== '' && opts.moyT2 !== undefined ? opts.moyT2 : '........'}</strong> </div> <div className="flex justify-between"> <span>Moy. Annuelle :</span> <strong>{opts.moyAnn !== '' && opts.moyAnn !== undefined ? `${opts.moyAnn} / 20` : '........'}</strong>
+                </div>
+                <div className="flex justify-between">
+                  <span>Rang :</span>
+                  <strong>{opts.rangAnn || '........'}</strong>
+                </div>
+              </div>
+              <div className="col-span-4 p-2 space-y-2 flex flex-col justify-center">
+                <div className="flex justify-between">
+                  <span>Fort moy. de la classe :</span>
+                  <strong>{opts.forteMoyAnn || '........'}</strong>
+                </div>
+                <div className="flex justify-between">
+                  <span>Faible moy. de la classe :</span>
+                  <strong>{opts.faibleMoyAnn || '........'}</strong>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Décision du Conseil des Professeurs & Appréciation du Chef d'Établissement */}
+          <div className="border-x border-b border-black grid grid-cols-12 text-[10.5px]">
+            <div className="col-span-7 border-r border-black p-2">
+              <p className="font-extrabold text-center underline mb-1.5">Décision du Conseil des Professeurs</p>
+              <div className="space-y-1">
+                {[
+                  { key: 'tableauHonneur', label: "Tableau d'honneur" },
+                  { key: 'encouragements', label: 'Encouragements' },
+                  { key: 'felicitation', label: 'Félicitation' },
+                  { key: 'blame', label: 'Blâme' },
+                  { key: 'exclu', label: 'Exclu' },
+                ].map((item) => {
+                  const checked = councilDecisions[item.key as keyof typeof councilDecisions];
+                  return (
+                    <div key={item.key} className="flex items-center justify-between pr-3">
+                      <span>{item.label}..............................................................</span>
+                      <span className="inline-flex items-center justify-center w-4 h-4 border border-black font-extrabold text-[10px]">
+                        {checked ? 'X' : ''}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="col-span-5 p-2 flex flex-col justify-between">
+              <p className="font-extrabold text-center underline">Appréciation du Chef d'Établissement</p>
+              <p className="text-center italic my-2 min-h-[48px] flex items-center justify-center">
+                {principalAppreciation}
+              </p>
+              <p className="text-right text-[9.5px] font-semibold">Signature & Cachet</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
   };
 
   if (!user) {
@@ -774,84 +849,28 @@ export function App() {
             </div>
           </div>
 
-          <div className="bg-white max-w-4xl mx-auto p-6 border-2 border-black text-black font-sans text-xs shadow-lg">
-            <div className="grid grid-cols-12 border-b-2 border-black pb-3 mb-3 items-center">
-              <div className="col-span-8 flex items-start gap-3 border-r border-black pr-3">
-                <img src="/logo-csb.png" alt="Logo" className="w-16 h-16 object-contain border border-slate-300" />
-                <div className="text-center flex-1 leading-tight">
-                  <p className="font-bold text-[11px] uppercase">REPUBLIQUE DU BENIN</p>
-                  <p className="font-extrabold text-[13px] uppercase">COMPLEXE SCOLAIRE BILINGUE PHILADELPHIA</p>
-                  <p className="italic text-[11px]">Sis à Golo-Lohoussa (Abomey-Calavi)</p>
-                  <p className="text-[11px] font-medium mt-0.5">09 BP : 238 Cotonou</p>
-                  <p className="text-[11px]">Tél : 01 97 95 75 63 / 01 61 31 99 68</p>
-                  <p className="text-[11px] underline">e-mail : philavin2@gmail.com</p>
-                </div>
-              </div>
-              <div className="col-span-4 pl-3 text-center">
-                <div className="border border-black py-1.5 px-2 font-extrabold text-sm uppercase bg-slate-100">
-                  BULLETIN DE NOTES
-                </div>
-                <div className="mt-3 text-xs font-bold">
-                  Année scolaire : <span className="underline">{selectedYear}</span>
-                </div>
-              </div>
-            </div>
-
-            <div className="space-y-1.5 mb-3 text-xs">
-              <div className="flex justify-between">
-                <span>Nom et Prénoms : <strong className="uppercase">{parentBulletin.student.lastName} {parentBulletin.student.firstName}</strong></span>
-                <span>Matricule : <strong>{parentBulletin.student.matricule}</strong></span>
-              </div>
-              <div className="flex justify-between font-semibold">
-                <span>Classe : {parentBulletin.student.className}</span>
-                <span>Effectif : {parentBulletin.student.classSize}</span>
-                <span className="uppercase font-extrabold">
-                  {parentBulletin.trimester === 'T1' ? '1er TRIMESTRE' : parentBulletin.trimester === 'T2' ? '2ème TRIMESTRE' : '3ème TRIMESTRE'}
-                </span>
-              </div>
-            </div>
-
-            <table className="w-full border-collapse border border-black text-[11px]">
-              <thead>
-                <tr className="bg-slate-100 font-bold text-center">
-                  <th className="border border-black p-1.5 text-left w-44">DISCIPLINES</th>
-                  <th className="border border-black p-1 w-10">COEF</th>
-                  <th className="border border-black p-1 w-14">Moy. Des Inter</th>
-                  <th className="border border-black p-1 w-12">Dev 1</th>
-                  <th className="border border-black p-1 w-12">Dev 2</th>
-                  <th className="border border-black p-1 w-14">Moy Trim</th>
-                  <th className="border border-black p-1 w-14">Moy Coef</th>
-                  <th className="border border-black p-1">App. des Prof</th>
-                </tr>
-              </thead>
-              <tbody>
-                {parentBulletin.rows.map((row) => (
-                  <tr key={row.id} className="text-center">
-                    <td className="border border-black px-1.5 py-1 text-left font-semibold">{row.name}</td>
-                    <td className="border border-black p-1 font-bold">{row.coefficient}</td>
-                    <td className="border border-black p-1">{row.interrogation.toFixed(2)}</td>
-                    <td className="border border-black p-1">{row.devoir1.toFixed(2)}</td>
-                    <td className="border border-black p-1">{row.devoir2.toFixed(2)}</td>
-                    <td className="border border-black p-1 font-bold">{row.moyTrim.toFixed(2)}</td>
-                    <td className="border border-black p-1 font-bold">{row.moyCoef.toFixed(2)}</td>
-                    <td className="border border-black px-1.5 py-1 text-left italic">{row.appreciation}</td>
-                  </tr>
-                ))}
-                <tr className="font-extrabold bg-slate-100 text-center">
-                  <td className="border border-black px-1.5 py-1.5 text-left">TOTAL</td>
-                  <td className="border border-black p-1.5">{parentBulletin.totalCoef}</td>
-                  <td className="border border-black p-1.5 bg-slate-200" colSpan={4}></td>
-                  <td className="border border-black p-1.5">{parentBulletin.totalMoyCoef}</td>
-                  <td className="border border-black p-1.5 bg-slate-200"></td>
-                </tr>
-              </tbody>
-            </table>
-
-            <div className="border-x border-b border-black p-2 flex justify-between font-extrabold text-sm bg-slate-50">
-              <span>Moyenne Trimestrielle</span>
-              <span>{parentBulletin.moyenneTrimestrielle} / 20</span>
-            </div>
-          </div>
+          {renderOfficialBulletinSheet({
+            studentLastName: parentBulletin.student.lastName,
+            studentFirstName: parentBulletin.student.firstName,
+            studentMatricule: parentBulletin.student.matricule,
+            isRepeatingStudent: parentBulletin.student.isRepeating,
+            className: parentBulletin.student.className,
+            classSize: parentBulletin.student.classSize,
+            trim: parentBulletin.trimester,
+            rows: parentBulletin.rows,
+            tCoef: parentBulletin.totalCoef,
+            tMoyCoef: parentBulletin.totalMoyCoef,
+            moyTrimestrielle: parentBulletin.moyenneTrimestrielle,
+            rangGen: parentBulletin.rangGeneral,
+            forteMoy: parentBulletin.forteMoyenne,
+            faibleMoy: parentBulletin.faibleMoyenne,
+            moyT1: parentBulletin.moyT1,
+            moyT2: parentBulletin.moyT2,
+            moyAnn: parentBulletin.moyAnnuelle,
+            rangAnn: parentBulletin.rangAnnuel,
+            forteMoyAnn: parentBulletin.forteMoyAnnuelle,
+            faibleMoyAnn: parentBulletin.faibleMoyAnnuelle,
+          })}
         </div>
       );
     }
@@ -917,7 +936,7 @@ export function App() {
               {error && <div className="bg-red-50 border-l-4 border-red-600 p-3 rounded text-sm text-red-700">{error}</div>}
               <div>
                 <label className="block text-xs font-bold text-slate-700 uppercase mb-1">Numéro Matricule *</label>
-                <input type="text" required placeholder="Ex: PHIL26-6e-001" value={parentMatricule} onChange={(e) => setParentMatricule(e.target.value)} className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm uppercase font-mono" />
+                <input type="text" required placeholder="Ex: PHIL26S-6e-001" value={parentMatricule} onChange={(e) => setParentMatricule(e.target.value)} className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm uppercase font-mono" />
               </div>
               <div>
                 <label className="block text-xs font-bold text-slate-700 uppercase mb-1">Trimestre</label>
@@ -944,12 +963,18 @@ export function App() {
     const moyDev = (g.devoir1 + g.devoir2) / 2;
     const moyTrim = Number(((g.interrogation + 2 * moyDev) / 3).toFixed(2));
     const moyCoef = Number((moyTrim * coef).toFixed(2));
-    return { ...s, ...g, coefficient: coef, moyTrim, moyCoef };
+    return { ...s, ...g, coefficient: coef, moyTrim, moyCoef, rang: '-' };
   });
 
   const totalCoef = bulletinRows.reduce((acc, r) => acc + r.coefficient, 0);
   const totalMoyCoef = Number(bulletinRows.reduce((acc, r) => acc + r.moyCoef, 0).toFixed(2));
   const moyenneTrimestrielle = totalCoef > 0 ? Number((totalMoyCoef / totalCoef).toFixed(2)) : 0;
+
+  // Calcul automatique de la moyenne annuelle si T1 et T2 sont renseignés au 3ème trimestre
+  const computedMoyAnnuelle =
+    moyT1Val !== '' && moyT2Val !== ''
+      ? Number(((parseFloat(moyT1Val) + parseFloat(moyT2Val) + moyenneTrimestrielle) / 3).toFixed(2))
+      : undefined;
 
   const effectiveClasses: SchoolClass[] =
     accountingData?.classes && accountingData.classes.length > 0 ? accountingData.classes : classes;
@@ -997,6 +1022,24 @@ export function App() {
     totalExpenses: accountingData?.stats.totalExpenses || 0,
     netBalance: computedClassStats.reduce((s, c) => s + c.collected, 0) - (accountingData?.stats.totalExpenses || 0),
   };
+
+  // Filtrage du personnel (Enseignants Primaire, Enseignants Secondaire, Administration)
+  const filteredStaffList = staffList.filter((m) => {
+    if (staffFilter === 'ALL') return true;
+    if (staffFilter === 'ADMIN') return m.role !== 'TEACHER';
+    if (staffFilter === 'PRIMAIRE') {
+      return (
+        m.role === 'TEACHER' &&
+        (/^\[PRIMAIRE\]/i.test(m.fullName) ||
+          (m.subjectsTaught || []).some((st) => st.subject?.class?.cycle === 'PRIMAIRE'))
+      );
+    }
+    // SECONDAIRE (inclut les enseignants déjà enregistrés sans préfixe explicite)
+    return (
+      m.role === 'TEACHER' &&
+      !/^\[PRIMAIRE\]/i.test(m.fullName)
+    );
+  });
 
   return (
     <div className="min-h-screen bg-slate-100 flex flex-col md:flex-row">
@@ -1051,31 +1094,7 @@ export function App() {
               </button>
             )}
             {isDirection && (
-              <button onClick={() => setActiveTab('staff')} className={`flex items-center gap-2 px-3 py-2 rounded-lg text-xs md:text-sm font-medium whitespace-nowrap cursor-pointer ${activeTab === 'staff' ? 'bg-amber-500 text-[#0f294a] font-bold' : 'text-slate-300 hover:bg-white/10'}`}>
-                <ShieldCheck className="w-4 h-4" /> Équipe & Enseignants
-              </button>
-            )}
-          </nav>
-        </div>
-
-        <div className="p-4 border-t border-slate-700">
-          <p className="text-xs font-semibold truncate mb-2">{user.fullName}</p>
-          <button onClick={handleLogout} className="w-full flex items-center justify-center gap-2 bg-red-600 hover:bg-red-700 text-white py-2 rounded-lg text-xs font-bold cursor-pointer">
-            <LogOut className="w-4 h-4" /> Déconnexion
-          </button>
-        </div>
-      </aside>
-
-      <main className="flex-1 p-4 md:p-6 overflow-y-auto">
-        {error && <div className="mb-4 bg-red-50 border-l-4 border-red-600 p-3 rounded flex items-center gap-2 text-sm text-red-700 print:hidden"><AlertCircle className="w-5 h-5 shrink-0" /><span>{error}</span></div>}
-        {successMsg && <div className="mb-4 bg-emerald-50 border-l-4 border-emerald-600 p-3 rounded flex items-center gap-2 text-sm text-emerald-800 print:hidden"><CheckCircle2 className="w-5 h-5 shrink-0" /><span>{successMsg}</span></div>}
-
-        {(activeTab === 'inscription' || activeTab === 'grades' || activeTab === 'bulletins') && (
-          <div className="bg-white p-4 rounded-xl border border-slate-200 mb-6 flex flex-wrap gap-4 items-center justify-between print:hidden">
-            <div className="flex flex-wrap gap-3 items-center">
-              <div>
-                <label className="block text-[11px] font-bold text-slate-500 uppercase">
-                  {user.role === 'TEACHER' ? 'Mes Classes Attribuées' : `Classe (${selectedYear})`}
+              <button onClick={() => setActiveTab('staff')} className={`flex items-center gap-2 px-3 py-2 rounded-lg text-xs md:text-sm font-medium whitespace-nowrap cursor-pointer ${activeTab === 'staff' ? 'bg-amber-500 text-[#0f294a] font-bold' : 'text-slate-300 hover:bg-white/10'}`}> <ShieldCheck className="w-4 h-4" /> Équipe & Enseignants </button> )} </nav> </div>  <div className="p-4 border-t border-slate-700"> <p className="text-xs font-semibold truncate mb-2">{user.fullName}</p> <button onClick={handleLogout} className="w-full flex items-center justify-center gap-2 bg-red-600 hover:bg-red-700 text-white py-2 rounded-lg text-xs font-bold cursor-pointer"> <LogOut className="w-4 h-4" /> Déconnexion </button> </div> </aside>  <main className="flex-1 p-4 md:p-6 overflow-y-auto"> {error && <div className="mb-4 bg-red-50 border-l-4 border-red-600 p-3 rounded flex items-center gap-2 text-sm text-red-700 print:hidden"><AlertCircle className="w-5 h-5 shrink-0" /><span>{error}</span></div>} {successMsg && <div className="mb-4 bg-emerald-50 border-l-4 border-emerald-600 p-3 rounded flex items-center gap-2 text-sm text-emerald-800 print:hidden"><CheckCircle2 className="w-5 h-5 shrink-0" /><span>{successMsg}</span></div>}  {(activeTab === 'inscription' \vert{}\vert{} activeTab === 'grades' \vert{}\vert{} activeTab === 'bulletins') && ( <div className="bg-white p-4 rounded-xl border border-slate-200 mb-6 flex flex-wrap gap-4 items-center justify-between print:hidden"> <div className="flex flex-wrap gap-3 items-center w-full"> <div className="min-w-[200px] flex-1 sm:flex-initial"> <label className="block text-[11px] font-bold text-slate-500 uppercase"> {user.role === 'TEACHER' ? 'Mes Classes Attribuées' : `Classe (${selectedYear})`}
                 </label>
                 <select
                   value={selectedClassId}
@@ -1085,14 +1104,14 @@ export function App() {
                     const cls = classes.find((c) => c.id === cid);
                     setSelectedStudentId(cls?.students[0]?.id || '');
                   }}
-                  className="border rounded-lg px-3 py-1.5 text-sm font-semibold text-[#0f294a]"
+                  className="w-full border rounded-lg px-3 py-1.5 text-sm font-semibold text-[#0f294a]"
                 >
                   {classes.map((c) => <option key={c.id} value={c.id}>[{c.cycle || 'SECONDAIRE'}] {c.name} ({c.students.length} élèves)</option>)}
                 </select>
               </div>
-              <div>
+              <div className="min-w-[220px] flex-1 sm:flex-initial">
                 <label className="block text-[11px] font-bold text-slate-500 uppercase">Élève</label>
-                <select value={selectedStudentId} onChange={(e) => setSelectedStudentId(e.target.value)} className="border rounded-lg px-3 py-1.5 text-sm font-semibold text-[#0f294a]">
+                <select value={selectedStudentId} onChange={(e) => setSelectedStudentId(e.target.value)} className="w-full border rounded-lg px-3 py-1.5 text-sm font-semibold text-[#0f294a]">
                   {currentClass?.students.map((s) => <option key={s.id} value={s.id}>{s.lastName} {s.firstName} ({s.matricule})</option>)}
                 </select>
               </div>
@@ -1108,18 +1127,39 @@ export function App() {
           </div>
         )}
 
-        {/* ONGLET 1 : INSCRIPTION & CLASSES (AVEC SUPPRESSION DE CLASSE) */}
+        {/* ONGLET 1 : INSCRIPTION & CLASSES (AVEC MATRICULE AUTOMATIQUE PHIL26S / PHIL26P) */}
         {activeTab === 'inscription' && canInscribe && (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <div className="bg-white p-6 rounded-xl shadow-sm border border-slate-200">
               <h3 className="font-bold text-lg text-[#0f294a] mb-4 flex items-center gap-2">
                 <UserPlus className="w-5 h-5 text-amber-500" />
-                {editingStudentId ? `Modifier : ${lastName} ${firstName}` : `Inscrire un Élève en : ${currentClass?.name || ''} (${selectedYear})`}
+                {editingStudentId ? `Modifier : ${lastName}${firstName}` : `Inscrire un Élève en : ${currentClass?.name \vert{}\vert{} ''} (${selectedYear})`}
               </h3>
               <form onSubmit={handleInscribeOrUpdateStudent} className="space-y-4 text-sm">
                 <div>
-                  <label className="block font-semibold mb-1">Numéro Matricule *</label>
-                  <input type="text" required placeholder="Ex: PHIL26-6e-001" value={matricule} onChange={(e) => setMatricule(e.target.value)} className="w-full border rounded-lg px-3 py-2" />
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="font-semibold">
+                      Numéro Matricule (Généré automatiquement) *
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => setMatricule(generateAutoMatricule(currentClass, selectedYear))}
+                      className="inline-flex items-center gap-1 text-[11px] font-bold text-[#0f294a] hover:underline cursor-pointer"
+                    >
+                      <RefreshCw className="w-3 h-3" /> Régénérer
+                    </button>
+                  </div>
+                  <input
+                    type="text"
+                    required
+                    placeholder={currentClass?.cycle === 'PRIMAIRE' ? 'Ex: PHIL26P-CI-001' : 'Ex: PHIL26S-6e-001'}
+                    value={matricule}
+                    onChange={(e) => setMatricule(e.target.value.toUpperCase())}
+                    className="w-full border border-amber-400 bg-amber-50/40 font-mono font-bold text-[#0f294a] rounded-lg px-3 py-2"
+                  />
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    Format automatique : <strong>PHIL26S-6e-001</strong> (Secondaire) • <strong>PHIL26P-CI-001</strong> (Primaire)
+                  </p>
                 </div>
                 <div className="grid grid-cols-2 gap-3">
                   <div>
@@ -1153,7 +1193,18 @@ export function App() {
                     {editingStudentId ? 'Enregistrer les modifications' : "Enregistrer l'inscription"}
                   </button>
                   {editingStudentId && (
-                    <button type="button" onClick={() => { setEditingStudentId(null); setMatricule(''); setLastName(''); setFirstName(''); }} className="px-4 py-2.5 border rounded-lg font-semibold cursor-pointer">Annuler</button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingStudentId(null);
+                        setMatricule(generateAutoMatricule(currentClass, selectedYear));
+                        setLastName('');
+                        setFirstName('');
+                      }}
+                      className="px-4 py-2.5 border rounded-lg font-semibold cursor-pointer"
+                    >
+                      Annuler
+                    </button>
                   )}
                 </div>
               </form>
@@ -1320,108 +1371,188 @@ export function App() {
           </div>
         )}
 
-        {/* ONGLET 3 : BULLETIN OFFICIEL */}
+        {/* ONGLET 3 : BULLETIN OFFICIEL CONFORME À LA MAQUETTE OFFICIELLE */}
         {activeTab === 'bulletins' && currentStudent && (
           <div className="space-y-4">
-            <div className="flex justify-end print:hidden">
-              <button onClick={() => window.print()} className="inline-flex items-center gap-2 bg-[#0f294a] text-white text-sm font-bold px-4 py-2 rounded-lg cursor-pointer">
-                <Printer className="w-4 h-4 text-amber-400" /> Imprimer / PDF
-              </button>
-            </div>
+            {/* Panneau rapide Direction pour compléter le Bilan & Décision du Conseil avant impression */}
+            <div className="bg-white p-4 rounded-xl border border-slate-200 space-y-3 text-xs print:hidden">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2">
+                <span className="font-bold text-[#0f294a] uppercase">
+                  Compléments du Bilan & Décision du Conseil ({trimester === 'T1' ? '1er Trimestre' : trimester === 'T2' ? '2ème Trimestre' : '3ème Trimestre — avec Bilan Annuel'})
+                </span>
+                <button onClick={() => window.print()} className="inline-flex items-center gap-2 bg-[#0f294a] hover:bg-[#183d6d] text-white text-xs font-bold px-4 py-2 rounded-lg cursor-pointer">
+                  <Printer className="w-4 h-4 text-amber-400" /> Imprimer / Exporter PDF
+                </button>
+              </div>
 
-            <div className="bg-white max-w-4xl mx-auto p-6 border-2 border-black text-black font-sans text-xs">
-              <div className="grid grid-cols-12 border-b-2 border-black pb-3 mb-3 items-center">
-                <div className="col-span-8 flex items-start gap-3 border-r border-black pr-3">
-                  <img src="/logo-csb.png" alt="Logo" className="w-16 h-16 object-contain border border-slate-300" />
-                  <div className="text-center flex-1 leading-tight">
-                    <p className="font-bold text-[11px] uppercase">REPUBLIQUE DU BENIN</p>
-                    <p className="font-extrabold text-[13px] uppercase">COMPLEXE SCOLAIRE BILINGUE PHILADELPHIA</p>
-                    <p className="italic text-[11px]">Sis à Golo-Lohoussa (Abomey-Calavi)</p>
-                    <p className="text-[11px] font-medium mt-0.5">09 BP : 238 Cotonou</p>
-                    <p className="text-[11px]">Tél : 01 97 95 75 63 / 01 61 31 99 68</p>
-                    <p className="text-[11px] underline">e-mail : philavin2@gmail.com</p>
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+                <div>
+                  <label className="block font-semibold text-slate-600 mb-0.5">Rang Trimestriel</label>
+                  <input type="text" placeholder="Ex: 1er, 2ème..." value={bulletinRank} onChange={(e) => setBulletinRank(e.target.value)} className="w-full border rounded px-2 py-1" />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-600 mb-0.5">Forte moy. classe</label>
+                  <input type="text" placeholder="Ex: 16.50" value={forteMoyClasse} onChange={(e) => setForteMoyClasse(e.target.value)} className="w-full border rounded px-2 py-1" />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-600 mb-0.5">Faible moy. classe</label>
+                  <input type="text" placeholder="Ex: 07.25" value={faibleMoyClasse} onChange={(e) => setFaibleMoyClasse(e.target.value)} className="w-full border rounded px-2 py-1" />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-600 mb-0.5">Appréciation Chef d'Étab.</label>
+                  <input type="text" placeholder="Ex: Travail satisfaisant" value={principalAppreciation} onChange={(e) => setPrincipalAppreciation(e.target.value)} className="w-full border rounded px-2 py-1" />
+                </div>
+              </div>
+
+              {trimester === 'T3' && (
+                <div className="grid grid-cols-2 md:grid-cols-5 gap-2 pt-2 border-t border-dashed">
+                  <div>
+                    <label className="block font-semibold text-amber-800 mb-0.5">Moy. 1er Trim.</label>
+                    <input type="number" step="0.01" placeholder="Ex: 12.40" value={moyT1Val} onChange={(e) => setMoyT1Val(e.target.value)} className="w-full border border-amber-300 rounded px-2 py-1" />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-amber-800 mb-0.5">Moy. 2ème Trim.</label>
+                    <input type="number" step="0.01" placeholder="Ex: 13.10" value={moyT2Val} onChange={(e) => setMoyT2Val(e.target.value)} className="w-full border border-amber-300 rounded px-2 py-1" />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-amber-800 mb-0.5">Rang Annuel</label>
+                    <input type="text" placeholder="Ex: 3ème" value={rangAnnuelVal} onChange={(e) => setRangAnnuelVal(e.target.value)} className="w-full border border-amber-300 rounded px-2 py-1" />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-amber-800 mb-0.5">Forte moy. Annuelle</label>
+                    <input type="text" placeholder="Ex: 16.80" value={forteMoyAnnuelleVal} onChange={(e) => setForteMoyAnnuelleVal(e.target.value)} className="w-full border border-amber-300 rounded px-2 py-1" />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-amber-800 mb-0.5">Faible moy. Annuelle</label>
+                    <input type="text" placeholder="Ex: 08.10" value={faibleMoyAnnuelleVal} onChange={(e) => setFaibleMoyAnnuelleVal(e.target.value)} className="w-full border border-amber-300 rounded px-2 py-1" />
                   </div>
                 </div>
-                <div className="col-span-4 pl-3 text-center">
-                  <div className="border border-black py-1.5 px-2 font-extrabold text-sm uppercase bg-slate-100">BULLETIN DE NOTES</div>
-                  <div className="mt-3 text-xs font-bold">Année scolaire : <span className="underline">{selectedYear}</span></div>
-                </div>
-              </div>
+              )}
 
-              <div className="space-y-1.5 mb-3 text-xs">
-                <div className="flex justify-between">
-                  <span>Nom et Prénoms : <strong className="uppercase">{currentStudent.lastName} {currentStudent.firstName}</strong></span>
-                  <span>Matricule : <strong>{currentStudent.matricule}</strong></span>
-                </div>
-                <div className="flex justify-between font-semibold">
-                  <span>Classe : {currentClass?.name}</span>
-                  <span>Effectif : {currentClass?.students.length}</span>
-                  <span className="uppercase font-extrabold">{trimester === 'T1' ? '1er TRIMESTRE' : trimester === 'T2' ? '2ème TRIMESTRE' : '3ème TRIMESTRE'}</span>
-                </div>
-              </div>
-
-              <table className="w-full border-collapse border border-black text-[11px]">
-                <thead>
-                  <tr className="bg-slate-100 font-bold text-center">
-                    <th className="border border-black p-1.5 text-left w-44">DISCIPLINES</th>
-                    <th className="border border-black p-1 w-10">COEF</th>
-                    <th className="border border-black p-1 w-14">Moy. Des Inter</th>
-                    <th className="border border-black p-1 w-12">Dev 1</th>
-                    <th className="border border-black p-1 w-12">Dev 2</th>
-                    <th className="border border-black p-1 w-14">Moy Trim</th>
-                    <th className="border border-black p-1 w-14">Moy Coef</th>
-                    <th className="border border-black p-1">App. des Prof</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {bulletinRows.map((row) => (
-                    <tr key={row.id} className="text-center">
-                      <td className="border border-black px-1.5 py-1 text-left font-semibold">{row.name}</td>
-                      <td className="border border-black p-1 font-bold">{row.coefficient}</td>
-                      <td className="border border-black p-1">{row.interrogation.toFixed(2)}</td>
-                      <td className="border border-black p-1">{row.devoir1.toFixed(2)}</td>
-                      <td className="border border-black p-1">{row.devoir2.toFixed(2)}</td>
-                      <td className="border border-black p-1 font-bold">{row.moyTrim.toFixed(2)}</td>
-                      <td className="border border-black p-1 font-bold">{row.moyCoef.toFixed(2)}</td>
-                      <td className="border border-black px-1.5 py-1 text-left italic">{row.appreciation}</td>
-                    </tr>
-                  ))}
-                  <tr className="font-extrabold bg-slate-100 text-center">
-                    <td className="border border-black px-1.5 py-1.5 text-left">TOTAL</td>
-                    <td className="border border-black p-1.5">{totalCoef}</td>
-                    <td className="border border-black p-1.5 bg-slate-200" colSpan={4}></td>
-                    <td className="border border-black p-1.5">{totalMoyCoef}</td>
-                    <td className="border border-black p-1.5 bg-slate-200"></td>
-                  </tr>
-                </tbody>
-              </table>
-
-              <div className="border-x border-b border-black p-2 flex justify-between font-extrabold text-sm bg-slate-50">
-                <span>Moyenne Trimestrielle</span>
-                <span>{moyenneTrimestrielle} / 20</span>
+              <div className="flex flex-wrap items-center gap-4 pt-1">
+                <span className="font-semibold text-slate-600">Décision du Conseil :</span>
+                {[
+                  { key: 'tableauHonneur', label: "Tableau d'honneur" },
+                  { key: 'encouragements', label: 'Encouragements' },
+                  { key: 'felicitation', label: 'Félicitation' },
+                  { key: 'blame', label: 'Blâme' },
+                  { key: 'exclu', label: 'Exclu' },
+                ].map((d) => (
+                  <label key={d.key} className="inline-flex items-center gap-1.5 cursor-pointer font-medium">
+                    <input
+                      type="checkbox"
+                      checked={councilDecisions[d.key as keyof typeof councilDecisions]}
+                      onChange={(e) =>
+                        setCouncilDecisions((prev) => ({ ...prev, [d.key]: e.target.checked }))
+                      }
+                    />
+                    {d.label}
+                  </label>
+                ))}
               </div>
             </div>
+
+            {renderOfficialBulletinSheet({
+              studentLastName: currentStudent.lastName,
+              studentFirstName: currentStudent.firstName,
+              studentMatricule: currentStudent.matricule,
+              isRepeatingStudent: currentStudent.isRepeating,
+              className: currentClass?.name || '',
+              classSize: currentClass?.students.length || 0,
+              trim: trimester,
+              rows: bulletinRows,
+              tCoef: totalCoef,
+              tMoyCoef: totalMoyCoef,
+              moyTrimestrielle: moyenneTrimestrielle,
+              rangGen: bulletinRank,
+              forteMoy: forteMoyClasse,
+              faibleMoy: faibleMoyClasse,
+              moyT1: moyT1Val,
+              moyT2: moyT2Val,
+              moyAnn: computedMoyAnnuelle,
+              rangAnn: rangAnnuelVal,
+              forteMoyAnn: forteMoyAnnuelleVal,
+              faibleMoyAnn: faibleMoyAnnuelleVal,
+            })}
           </div>
         )}
 
-        {/* ONGLET 4 : frmInscription */}
+        {/* ONGLET 4 : frmInscription (SCOLARITÉ + REÇU IMPRIMABLE & TÉLÉCHARGEABLE) */}
         {activeTab === 'frmInscription' && (
           <div className="space-y-6">
             {printedReceipt && (
-              <div className="bg-white max-w-lg mx-auto p-5 border-2 border-black text-xs space-y-2 shadow-md">
-                <div className="flex justify-between items-center border-b border-black pb-2">
+              <div className="bg-white max-w-xl mx-auto p-6 border-2 border-black text-xs space-y-3 shadow-lg">
+                <div className="flex justify-between items-start border-b-2 border-black pb-2.5">
                   <div>
-                    <p className="font-extrabold uppercase">CSB PHILADELPHIA</p>
-                    <p className="text-[11px]">REÇU DE PAIEMENT — {selectedYear}</p>
+                    <p className="text-[10px] font-bold uppercase">RÉPUBLIQUE DU BÉNIN</p>
+                    <p className="font-extrabold text-sm uppercase">CSB PHILADELPHIA</p>
+                    <p className="text-[10px]">Golo-Lohoussa (Abomey-Calavi) • Tél: 01 97 95 75 63</p>
+                    <p className="text-[11px] font-bold mt-1">REÇU DE PAIEMENT — Année {selectedYear}</p>
                   </div>
-                  <strong className="font-mono">{printedReceipt.receiptNumber}</strong>
+                  <div className="text-right">
+                    <span className="border border-black px-2 py-1 font-mono font-extrabold bg-slate-100 block">
+                      {printedReceipt.receiptNumber}
+                    </span>
+                    <span className="text-[10px] text-slate-600 mt-1 block">
+                      Date : {new Date(printedReceipt.paidAt || Date.now()).toLocaleDateString('fr-FR')}
+                    </span>
+                  </div>
                 </div>
-                <p>Élève : <strong>{printedReceipt.student?.lastName} {printedReceipt.student?.firstName}</strong> ({printedReceipt.student?.matricule})</p>
-                <p>Classe : <strong>{printedReceipt.student?.class?.name}</strong> • Motif : <strong>{printedReceipt.paymentType}</strong></p>
-                <p className="text-sm font-extrabold">Montant versé : {Number(printedReceipt.amount).toLocaleString()} FCFA ({printedReceipt.paymentMethod})</p>
-                <div className="flex justify-end gap-2 pt-2 print:hidden">
-                  <button onClick={() => window.print()} className="bg-[#0f294a] text-white px-3 py-1 rounded font-bold cursor-pointer">Imprimer le reçu</button>
-                  <button onClick={() => setPrintedReceipt(null)} className="border px-3 py-1 rounded cursor-pointer">Fermer</button>
+
+                <div className="space-y-1">
+                  <p>Élève : <strong className="uppercase">{printedReceipt.student?.lastName} {printedReceipt.student?.firstName}</strong> ({printedReceipt.student?.matricule})</p>
+                  <p>Classe : <strong>{printedReceipt.student?.class?.name}</strong> &nbsp;•&nbsp; Mode : <strong>{printedReceipt.paymentMethod}</strong></p>
+                </div>
+
+                <table className="w-full border-collapse border border-black text-xs">
+                  <thead>
+                    <tr className="bg-slate-100">
+                      <th className="border border-black p-1.5 text-left">Libellé / Tranche</th>
+                      <th className="border border-black p-1.5 text-right">Montant</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td className="border border-black p-1.5 font-semibold">{printedReceipt.paymentType}</td>
+                      <td className="border border-black p-1.5 text-right font-extrabold text-sm">
+                        {Number(printedReceipt.amount).toLocaleString()} FCFA
+                      </td>
+                    </tr>
+                    {printedReceipt.remainingAfter !== undefined && (
+                      <tr>
+                        <td className="border border-black p-1.5">Reste à payer sur l'année</td>
+                        <td className="border border-black p-1.5 text-right font-bold">
+                          {Number(printedReceipt.remainingAfter).toLocaleString()} FCFA
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+
+                <div className="flex justify-between pt-4 text-[11px]">
+                  <span>Signature Parent / Élève</span>
+                  <strong>La Comptabilité / Direction</strong>
+                </div>
+
+                <div className="flex flex-wrap justify-end gap-2 pt-3 border-t print:hidden">
+                  <button
+                    onClick={() => handleDownloadReceiptFile(printedReceipt)}
+                    className="inline-flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 rounded font-bold cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" /> Télécharger le reçu
+                  </button>
+                  <button
+                    onClick={() => window.print()}
+                    className="inline-flex items-center gap-1.5 bg-[#0f294a] hover:bg-[#183d6d] text-white px-3 py-1.5 rounded font-bold cursor-pointer"
+                  >
+                    <Printer className="w-3.5 h-3.5 text-amber-400" /> Imprimer / PDF
+                  </button>
+                  <button
+                    onClick={() => setPrintedReceipt(null)}
+                    className="border px-3 py-1.5 rounded font-semibold cursor-pointer"
+                  >
+                    Fermer
+                  </button>
                 </div>
               </div>
             )}
@@ -1548,27 +1679,56 @@ export function App() {
                       <th className="p-2 text-right">Total Dû</th>
                       <th className="p-2 text-right">Payé</th>
                       <th className="p-2 text-right">Reste à Payer</th>
-                      <th className="p-2 text-center">Statut</th>
+                      <th className="p-2 text-center">Action / Reçu</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y">
-                    {filteredAccountingStudents.map((st) => (
-                      <tr key={st.id} className="hover:bg-slate-50">
-                        <td className="p-2 font-mono">{st.matricule}</td>
-                        <td className="p-2 font-bold text-[#0f294a]">{st.lastName} {st.firstName}</td>
-                        <td className="p-2"><span className="px-2 py-0.5 rounded bg-slate-200 font-semibold mr-1">{st.cycle}</span>{st.className}</td>
-                        <td className="p-2 text-right">{st.due.toLocaleString()} F</td>
-                        <td className="p-2 text-right font-bold text-emerald-700">{st.paid.toLocaleString()} F</td>
-                        <td className="p-2 text-right font-bold text-red-600">{st.remaining.toLocaleString()} F</td>
-                        <td className="p-2 text-center">
-                          {st.remaining === 0 && st.due > 0 ? (
-                            <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-bold">SOLDÉ</span>
-                          ) : (
-                            <button onClick={() => setPayStudentId(st.id)} className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 font-bold cursor-pointer hover:bg-amber-200">Encaisser</button>
-                          )}
-                        </td>
-                      </tr>
-                    ))}
+                    {filteredAccountingStudents.map((st) => {
+                      const lastPayment = st.payments && st.payments.length > 0 ? st.payments[st.payments.length - 1] : null;
+                      return (
+                        <tr key={st.id} className="hover:bg-slate-50">
+                          <td className="p-2 font-mono">{st.matricule}</td>
+                          <td className="p-2 font-bold text-[#0f294a]">{st.lastName} {st.firstName}</td>
+                          <td className="p-2"><span className="px-2 py-0.5 rounded bg-slate-200 font-semibold mr-1">{st.cycle}</span>{st.className}</td>
+                          <td className="p-2 text-right">{st.due.toLocaleString()} F</td>
+                          <td className="p-2 text-right font-bold text-emerald-700">{st.paid.toLocaleString()} F</td>
+                          <td className="p-2 text-right font-bold text-red-600">{st.remaining.toLocaleString()} F</td>
+                          <td className="p-2 text-center whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1">
+                              {st.remaining === 0 && st.due > 0 ? (
+                                <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-bold">SOLDÉ</span>
+                              ) : (
+                                <button onClick={() => setPayStudentId(st.id)} className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 font-bold cursor-pointer hover:bg-amber-200">
+                                  Encaisser
+                                </button>
+                              )}
+                              {lastPayment && (
+                                <button
+                                  onClick={() =>
+                                    setPrintedReceipt({
+                                      ...lastPayment,
+                                      student: {
+                                        lastName: st.lastName,
+                                        firstName: st.firstName,
+                                        matricule: st.matricule,
+                                        class: { name: st.className },
+                                      },
+                                      totalDue: st.due,
+                                      totalPaidAfter: st.paid,
+                                      remainingAfter: st.remaining,
+                                    })
+                                  }
+                                  title="Afficher / Télécharger le dernier reçu"
+                                  className="px-2 py-0.5 rounded bg-slate-200 hover:bg-slate-300 text-[#0f294a] font-bold cursor-pointer"
+                                >
+                                  Reçu
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -1738,7 +1898,7 @@ export function App() {
           </div>
         )}
 
-        {/* ONGLET 7 : ÉQUIPE & ENSEIGNANTS (CREATION + MODIFICATION + ATTRIBUTION CLASSES/MATIERES) */}
+        {/* ONGLET 7 : ÉQUIPE & ENSEIGNANTS (PRIMAIRE + SECONDAIRE + COMPTES EXISTANTS) */}
         {activeTab === 'staff' && isDirection && (
           <div className="space-y-6">
             {assigningTeacher && (
@@ -1748,25 +1908,19 @@ export function App() {
                     <Sliders className="w-5 h-5 text-amber-600" />
                     Attribuer les classes et matières de : {assigningTeacher.fullName}
                   </h3>
-                  <button onClick={() => setAssigningTeacher(null)} className="text-xs font-bold text-slate-500 hover:text-black cursor-pointer">
-                    Fermer
-                  </button>
                 </div>
-                <p className="text-xs text-slate-600 mb-4">
-                  Cochez les matières que cet enseignant enseigne dans ses différentes classes (1, 2 ou 3 classes). Lorsqu'il se connectera, il ne verra que ces classes et ces matières.
-                </p>
 
-                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 max-h-80 overflow-y-auto pr-1">
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 max-h-80 overflow-y-auto p-2 border rounded-lg bg-slate-50 text-xs">
                   {classes.map((cls) => (
-                    <div key={cls.id} className="border rounded-lg p-3 bg-slate-50">
-                      <p className="font-bold text-xs text-[#0f294a] uppercase border-b pb-1 mb-2">
-                        {cls.name} ({cls.cycle || 'SECONDAIRE'})
+                    <div key={cls.id} className="bg-white p-3 rounded-lg border border-slate-200">
+                      <p className="font-extrabold text-[#0f294a] mb-2 border-b pb-1">
+                        [{cls.cycle || 'SECONDAIRE'}] {cls.name}
                       </p>
-                      <div className="space-y-1.5">
-                        {sortSubjectsOfficial(cls.subjects).map((subj) => {
+                      <div className="space-y-1">
+                        {cls.subjects.map((subj) => {
                           const checked = selectedSubjectIds.includes(subj.id);
                           return (
-                            <label key={subj.id} className="flex items-center gap-2 text-xs cursor-pointer">
+                            <label key={subj.id} className="flex items-center gap-2 cursor-pointer">
                               <input
                                 type="checkbox"
                                 checked={checked}
@@ -1803,80 +1957,7 @@ export function App() {
                 <h3 className="font-bold text-lg text-[#0f294a] mb-4 flex items-center gap-2">
                   <ShieldCheck className="w-5 h-5 text-amber-500" />
                   {editingStaffId
-                    ? `Modifier les accès de : ${staffName}`
-                    : 'Créer un compte Personnel (Enseignant, Secrétaire, Comptable)'}
-                </h3>
-                <form onSubmit={handleCreateOrUpdateStaff} className="space-y-4 text-sm">
-                  <div>
-                    <label className="block font-semibold mb-1">Nom & Prénoms *</label>
-                    <input type="text" required placeholder="Ex: Eliane AKPO (Français 6ème)" value={staffName} onChange={(e) => setStaffName(e.target.value)} className="w-full border rounded-lg px-3 py-2" />
-                  </div>
-                  <div>
-                    <label className="block font-semibold mb-1">Email de connexion *</label>
-                    <input type="email" required value={staffEmail} onChange={(e) => setStaffEmail(e.target.value)} className="w-full border rounded-lg px-3 py-2" />
-                  </div>
-                  <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <label className="block font-semibold mb-1">
-                        {editingStaffId ? 'Nouveau mot de passe (optionnel)' : 'Mot de passe *'}
-                      </label>
-                      <input
-                        type="text"
-                        required={!editingStaffId}
-                        placeholder={editingStaffId ? 'Laisser vide pour garder' : 'Définir mot de passe'}
-                        value={staffPassword}
-                        onChange={(e) => setStaffPassword(e.target.value)}
-                        className="w-full border rounded-lg px-3 py-2"
-                      />
-                    </div>
-                    <div>
-                      <label className="block font-semibold mb-1">Rôle *</label>
-                      <select value={staffRole} onChange={(e) => setStaffRole(e.target.value as 'TEACHER' | 'SECRETARY' | 'ACCOUNTANT' | 'ADMIN')} className="w-full border rounded-lg px-3 py-2">
-                        <option value="TEACHER">Enseignant (Saisie Notes)</option>
-                        <option value="SECRETARY">Secrétariat (Inscriptions)</option>
-                        <option value="ACCOUNTANT">Comptable (frmInscription & Frais Généraux)</option>
-                        <option value="ADMIN">Directeur / Censeur</option>
-                      </select>
-                    </div>
-                  </div>
-                  <div>
-                    <label className="block font-semibold mb-1">Téléphone</label>
-                    <input type="text" placeholder="Ex: 0169894149" value={staffPhone} onChange={(e) => setStaffPhone(e.target.value)} className="w-full border rounded-lg px-3 py-2" />
-                  </div>
-                  <div className="flex gap-2">
-                    <button type="submit" className="flex-1 bg-[#0f294a] hover:bg-[#183d6d] text-white font-bold py-2.5 rounded-lg cursor-pointer">
-                      {editingStaffId ? 'Enregistrer les modifications' : "Créer l'accès de travail"}
-                    </button>
-                    {editingStaffId && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setEditingStaffId(null);
-                          setStaffName('');
-                          setStaffEmail('');
-                          setStaffPassword('');
-                          setStaffPhone('');
-                        }}
-                        className="px-4 py-2.5 border rounded-lg font-semibold cursor-pointer"
-                      >
-                        Annuler
-                      </button>
-                    )}
-                  </div>
-                </form>
-              </div>
-
-              <div className="bg-white p-6 rounded-xl shadow-sm border border-slate-200">
-                <h3 className="font-bold text-base text-[#0f294a] mb-3 flex items-center gap-2">
-                  <Users className="w-5 h-5 text-[#0f294a]" /> Personnel ayant accès au portail ({staffList.length})
-                </h3>
-                <ul className="divide-y text-sm">
-                  {staffList.map((member) => (
-                    <li key={member.id} className="py-3 flex justify-between items-start gap-2">
-                      <div>
-                        <strong className="block text-[#0f294a]">{member.fullName}</strong>
-                        <span className="text-xs text-slate-500 block">
-                          {member.email} {member.phone ? `• ${member.phone}` : ''} •{' '}
+                    ? `Modifier les accès de : ${staffName}` : 'Inscrire un Enseignant (Primaire / Secondaire) ou Personnel'} </h3> <form onSubmit={handleCreateOrUpdateStaff} className="space-y-4 text-sm"> <div className="grid grid-cols-1 sm:grid-cols-2 gap-3"> <div> <label className="block font-semibold mb-1">Rôle *</label> <select value={staffRole} onChange={(e) => setStaffRole(e.target.value as 'TEACHER' \vert{} 'SECRETARY' \vert{} 'ACCOUNTANT' \vert{} 'ADMIN')} className="w-full border rounded-lg px-3 py-2" > <option value="TEACHER">Enseignant (Saisie Notes)</option> <option value="SECRETARY">Secrétariat (Inscriptions)</option> <option value="ACCOUNTANT">Comptable (frmInscription & Frais)</option> <option value="ADMIN">Directeur / Censeur</option> </select> </div> {staffRole === 'TEACHER' && ( <div> <label className="block font-semibold mb-1">Cycle d'enseignement *</label> <select value={staffTeacherCycle} onChange={(e) => setStaffTeacherCycle(e.target.value as 'PRIMAIRE' \vert{} 'SECONDAIRE')} className="w-full border border-amber-400 bg-amber-50/40 font-bold text-[#0f294a] rounded-lg px-3 py-2" > <option value="PRIMAIRE">Cycle PRIMAIRE (CI - CM2)</option> <option value="SECONDAIRE">Cycle SECONDAIRE (6ème - Tle)</option> </select> </div> )} </div> <div> <label className="block font-semibold mb-1">Nom & Prénoms *</label> <input type="text" required placeholder="Ex: Eliane AKPO (Français 6ème)" value={staffName} onChange={(e) => setStaffName(e.target.value)} className="w-full border rounded-lg px-3 py-2" /> </div> <div> <label className="block font-semibold mb-1">Email de connexion *</label> <input type="email" required placeholder="ex: nom@csbphiladelphia.bj" value={staffEmail} onChange={(e) => setStaffEmail(e.target.value)} className="w-full border rounded-lg px-3 py-2" /> </div> <div className="grid grid-cols-2 gap-3"> <div> <label className="block font-semibold mb-1"> {editingStaffId ? 'Nouveau mot de passe (optionnel)' : 'Mot de passe *'} </label> <input type="text" required={!editingStaffId} placeholder={editingStaffId ? 'Laisser vide pour garder' : 'Définir mot de passe'} value={staffPassword} onChange={(e) => setStaffPassword(e.target.value)} className="w-full border rounded-lg px-3 py-2" /> </div> <div> <label className="block font-semibold mb-1">Téléphone</label> <input type="text" placeholder="Ex: 0169894149" value={staffPhone} onChange={(e) => setStaffPhone(e.target.value)} className="w-full border rounded-lg px-3 py-2" /> </div> </div> <div className="flex gap-2"> <button type="submit" className="flex-1 bg-[#0f294a] hover:bg-[#183d6d] text-white font-bold py-2.5 rounded-lg cursor-pointer"> {editingStaffId ? 'Enregistrer les modifications' : "Créer l'accès de travail"} </button> {editingStaffId && ( <button type="button" onClick={() => { setEditingStaffId(null); setStaffName(''); setStaffEmail(''); setStaffPassword(''); setStaffPhone(''); }} className="px-4 py-2.5 border rounded-lg font-semibold cursor-pointer" > Annuler </button> )} </div> </form> </div>  <div className="bg-white p-6 rounded-xl shadow-sm border border-slate-200"> <div className="flex flex-wrap items-center justify-between gap-2 mb-3"> <h3 className="font-bold text-base text-[#0f294a] flex items-center gap-2"> <Users className="w-5 h-5 text-[#0f294a]" /> Personnel & Enseignants ({filteredStaffList.length}) </h3> <select value={staffFilter} onChange={(e) => setStaffFilter(e.target.value as 'ALL' \vert{} 'PRIMAIRE' \vert{} 'SECONDAIRE' \vert{} 'ADMIN')} className="border rounded-lg px-2.5 py-1 text-xs font-bold text-[#0f294a]" > <option value="ALL">Tous ({staffList.length})</option> <option value="PRIMAIRE">Enseignants Primaire</option> <option value="SECONDAIRE">Enseignants Secondaire</option> <option value="ADMIN">Direction / Secrétariat / Compta</option> </select> </div>  <ul className="divide-y text-sm max-h-[500px] overflow-y-auto"> {filteredStaffList.map((member) => ( <li key={member.id} className="py-3 flex justify-between items-start gap-2"> <div> <strong className="block text-[#0f294a]">{member.fullName}</strong> <span className="text-xs text-slate-500 block"> {member.email} {member.phone ? `• ${member.phone}` : ''} •{' '}
                           <span className="font-bold text-amber-700">{member.role}</span>
                         </span>
                         {member.role === 'TEACHER' && (
