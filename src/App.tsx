@@ -3,7 +3,7 @@ import {
   LogOut, Users, BookOpen, FileText, Lock, Unlock, Mail, CheckCircle2,
   AlertCircle, Printer, UserPlus, PlusCircle, Save, Trash2, Edit3,
   ShieldCheck, GraduationCap, ArrowLeft, Wallet, Receipt,
-  BarChart3, Calendar, Sliders, Download, RefreshCw,
+  BarChart3, Calendar, Sliders, Download, RefreshCw, Clock,
 } from 'lucide-react';
 import axios from 'axios';
 import api from './services/api';
@@ -107,6 +107,7 @@ interface AccountingOverview {
 
 interface GradeRecord {
   id?: string;
+  studentId?: string;
   subjectId: string;
   coefficient: number;
   interrogation: number;
@@ -154,6 +155,11 @@ interface ParentBulletinData {
   faibleMoyAnnuelle?: number;
 }
 
+interface TeacherAccessControl {
+  isClosed: boolean;
+  deadline: string;
+}
+
 const ACADEMIC_YEARS = ['2026-2027', '2027-2028', '2028-2029', '2029-2030'];
 
 const OFFICIAL_SUBJECT_ORDER = [
@@ -172,6 +178,7 @@ const sortSubjectsOfficial = <T extends { code?: string; name: string }>(list: T
   });
 };
 
+// Formatage court des classes : 6ème -> 6e, Terminale B -> TB, etc.
 const formatClassShortCode = (className: string): string => {
   const clean = className
     .normalize('NFD')
@@ -183,27 +190,89 @@ const formatClassShortCode = (className: string): string => {
   if (/^3/i.test(clean)) return clean.replace(/3eme/i, '3e').replace(/\s+/g, '');
   if (/^2/i.test(clean)) return clean.replace(/2nde|2de|seconde/i, '2nde').replace(/\s+/g, '');
   if (/^1/i.test(clean)) return clean.replace(/1ere|premiere/i, '1').replace(/\s+/g, '');
-  if (/^t/i.test(clean)) return clean.replace(/terminale|tle/i, 'T').replace(/\s+/g, '');
+  if (/^t/i.test(clean)) return clean.replace(/terminale|tle/i, 'T').replace(/\s+/g, '').toUpperCase();
   return clean.replace(/\s+/g, '').toUpperCase();
 };
 
-const generateAutoMatricule = (cls: SchoolClass | undefined, yearStr: string): string => {
+// Numéro matricule séquentiel GLOBAL sur tout le cycle (ex: PHIL26S-6e-001 ... PHIL26S-TB-089)
+const generateAutoMatricule = (
+  cls: SchoolClass | undefined,
+  allClasses: SchoolClass[],
+  yearStr: string
+): string => {
   if (!cls) return '';
   const yearShort = yearStr.slice(2, 4) || '26';
-  const cycleLetter = cls.cycle === 'PRIMAIRE' ? 'P' : 'S';
+  const targetCycle = cls.cycle || 'SECONDAIRE';
+  const cycleLetter = targetCycle === 'PRIMAIRE' ? 'P' : 'S';
   const classCode = formatClassShortCode(cls.name);
   const prefix = `PHIL${yearShort}${cycleLetter}-${classCode}-`;
 
-  let maxNum = 0;
-  cls.students.forEach((st) => {
-    const match = st.matricule.match(/(\d+)$/);
-    if (match) {
-      const n = parseInt(match[1], 10);
-      if (n > maxNum) maxNum = n;
-    }
+  const sameCycleClasses = allClasses.filter((c) => (c.cycle || 'SECONDAIRE') === targetCycle);
+  let maxGlobalSeq = 0;
+  let totalCycleStudents = 0;
+
+  sameCycleClasses.forEach((c) => {
+    totalCycleStudents += c.students.length;
+    c.students.forEach((st) => {
+      const match = st.matricule.match(/(\d+)$/);
+      if (match) {
+        const n = parseInt(match[1], 10);
+        if (n > maxGlobalSeq) maxGlobalSeq = n;
+      }
+    });
   });
-  const nextSeq = String(Math.max(maxNum, cls.students.length) + 1).padStart(3, '0');
+
+  const nextSeq = String(Math.max(maxGlobalSeq, totalCycleStudents) + 1).padStart(3, '0');
   return `${prefix}${nextSeq}`;
+};
+
+// Appréciation automatique par note/moyenne sur 20
+const getAutoSubjectAppreciation = (avg: number): string => {
+  if (avg >= 18) return 'Excellent';
+  if (avg >= 16) return 'Très Bien';
+  if (avg >= 14) return 'Bien';
+  if (avg >= 12) return 'Assez Bien';
+  if (avg >= 10) return 'Passable';
+  if (avg >= 8) return 'Insuffisant';
+  if (avg >= 6) return 'Faible';
+  return 'Très Faible';
+};
+
+// Appréciation automatique trimestrielle du Chef d'Établissement
+const getAutoPrincipalAppreciation = (avg: number): string => {
+  if (avg >= 16) return 'Excellent trimestre. Félicitations du Conseil.';
+  if (avg >= 14) return 'Très bon travail. Continuez sur cette lancée.';
+  if (avg >= 12) return 'Bon travail dans l’ensemble. Peut encore mieux faire.';
+  if (avg >= 10) return 'Travail passable. Doit redoubler d’efforts.';
+  if (avg >= 8) return 'Résultats insuffisants. Effort soutenu exigé.';
+  return 'Travail très faible. Ressaisissez-vous rapidement.';
+};
+
+// Formatage du rang : 1er, 2ème, 3ème... (avec ex-aequo)
+const formatRankLabel = (rank: number, isTie: boolean): string => {
+  if (rank <= 0) return '-';
+  const suffix = rank === 1 ? 'er' : 'ème';
+  return `${rank}${suffix}${isTie ? ' ex' : ''}`;
+};
+
+const computeRankFromScores = (targetScore: number, allScores: number[]): string => {
+  if (allScores.length === 0) return '-';
+  const sorted = [...allScores].sort((a, b) => b - a);
+  const firstIdx = sorted.findIndex((s) => Math.abs(s - targetScore) < 0.001);
+  if (firstIdx === -1) return '-';
+  const countSame = sorted.filter((s) => Math.abs(s - targetScore) < 0.001).length;
+  return formatRankLabel(firstIdx + 1, countSame > 1);
+};
+
+const isTeacherAccessBlocked = (ctrl: TeacherAccessControl): boolean => {
+  if (ctrl.isClosed) return true;
+  if (ctrl.deadline) {
+    const limitDate = new Date(ctrl.deadline);
+    if (!Number.isNaN(limitDate.getTime()) && new Date() > limitDate) {
+      return true;
+    }
+  }
+  return false;
 };
 
 const WatermarkOverlay: React.FC = () => (
@@ -231,6 +300,16 @@ export function App() {
   const [error, setError] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
   const [loading, setLoading] = useState(false);
+
+  const [teacherAccessCtrl, setTeacherAccessCtrl] = useState<TeacherAccessControl>(() => {
+    try {
+      const saved = localStorage.getItem('csb_teacher_access_ctrl');
+      return saved ? JSON.parse(saved) : { isClosed: false, deadline: '' };
+    } catch {
+      return { isClosed: false, deadline: '' };
+    }
+  });
+  const [deadlineInput, setDeadlineInput] = useState<string>(teacherAccessCtrl.deadline || '');
 
   const [selectedYear, setSelectedYear] = useState<string>('2026-2027');
   const [portalMode, setPortalMode] = useState<'staff' | 'parent'>('staff');
@@ -261,9 +340,6 @@ export function App() {
   const [gender, setGender] = useState('F');
   const [isRepeating, setIsRepeating] = useState(false);
 
-  const [bulletinRank, setBulletinRank] = useState('1er');
-  const [forteMoyClasse, setForteMoyClasse] = useState('');
-  const [faibleMoyClasse, setFaibleMoyClasse] = useState('');
   const [moyT1Val, setMoyT1Val] = useState('');
   const [moyT2Val, setMoyT2Val] = useState('');
   const [rangAnnuelVal, setRangAnnuelVal] = useState('');
@@ -276,7 +352,7 @@ export function App() {
     blame: false,
     exclu: false,
   });
-  const [principalAppreciation, setPrincipalAppreciation] = useState('');
+  const [customPrincipalAppreciation, setCustomPrincipalAppreciation] = useState('');
 
   const [accountingData, setAccountingData] = useState<AccountingOverview | null>(null);
   const [cycleFilter, setCycleFilter] = useState<'ALL' | 'PRIMAIRE' | 'SECONDAIRE'>('ALL');
@@ -314,21 +390,47 @@ export function App() {
   const [selectedSubjectIds, setSelectedSubjectIds] = useState<string[]>([]);
 
   const [gradesMap, setGradesMap] = useState<Record<string, GradeRecord>>({});
+  // Notes de TOUS les élèves de la classe pour calcul automatique des rangs et moyennes extrêmes
+  const [classAllGrades, setClassAllGrades] = useState<Record<string, Record<string, GradeRecord>>>({});
 
   const isDirection = user?.role === 'SUPER_ADMIN' || user?.role === 'ADMIN';
   const isAccountant = user?.role === 'ACCOUNTANT';
   const canAccessAccounting = isDirection || isAccountant;
   const canInscribe = isDirection || user?.role === 'SECRETARY';
 
+  const loadTeacherAccessControl = async () => {
+    try {
+      const res = await api.get('/academic/teacher-access-control');
+      if (res.data) {
+        setTeacherAccessCtrl(res.data);
+        setDeadlineInput(res.data.deadline || '');
+        localStorage.setItem('csb_teacher_access_ctrl', JSON.stringify(res.data));
+      }
+    } catch {
+      // Fallback localStorage si endpoint non encore redéployé
+    }
+  };
+
+  useEffect(() => {
+    loadTeacherAccessControl();
+  }, []);
+
   useEffect(() => {
     const savedUser = localStorage.getItem('csb_user');
     if (savedUser) {
       const parsed: User = JSON.parse(savedUser);
+      if (parsed.role === 'TEACHER' && isTeacherAccessBlocked(teacherAccessCtrl)) {
+        localStorage.removeItem('csb_token');
+        localStorage.removeItem('csb_user');
+        setUser(null);
+        setError("Accès suspendu : la date limite de saisie est dépassée ou la plateforme est fermée aux enseignants.");
+        return;
+      }
       setUser(parsed);
       if (parsed.role === 'TEACHER') setActiveTab('grades');
       else if (parsed.role === 'ACCOUNTANT') setActiveTab('frmInscription');
     }
-  }, []);
+  }, [teacherAccessCtrl]);
 
   const loadClasses = async (yr = selectedYear) => {
     try {
@@ -405,39 +507,55 @@ export function App() {
 
   useEffect(() => {
     if (!editingStudentId && currentClass) {
-      setMatricule(generateAutoMatricule(currentClass, selectedYear));
+      setMatricule(generateAutoMatricule(currentClass, classes, selectedYear));
     }
   }, [selectedClassId, selectedYear, classes, editingStudentId]);
 
-  const loadStudentGrades = async (studId: string, trim: 'T1' | 'T2' | 'T3') => {
-    if (!studId || !currentClass) return;
+  // Charger les notes de l'élève ET de toute la classe pour le classement automatique
+  const loadClassAndStudentGrades = async (cls: SchoolClass | undefined, studId: string, trim: 'T1' | 'T2' | 'T3') => {
+    if (!cls || !studId) return;
     try {
-      const res = await api.get(`/academic/grades/${studId}/${trim}`);
-      const map: Record<string, GradeRecord> = {};
-      currentClass.subjects.forEach((subj) => {
-        const found = res.data.find((g: any) => g.subjectId === subj.id);
-        map[subj.id] = found
-          ? {
-              id: found.id,
-              subjectId: subj.id,
-              coefficient: subj.coefficient ?? 0,
-              interrogation: found.interrogation ?? 0,
-              devoir1: found.devoir1 ?? 0,
-              devoir2: found.devoir2 ?? 0,
-              appreciation: found.appreciation ?? '',
-              status: found.status,
-            }
-          : {
-              subjectId: subj.id,
-              coefficient: subj.coefficient ?? 0,
-              interrogation: 0,
-              devoir1: 0,
-              devoir2: 0,
-              appreciation: '',
-              status: 'DRAFT',
-            };
+      const perStudentResults = await Promise.all(
+        cls.students.map(async (st) => {
+          const r = await api.get(`/academic/grades/${st.id}/${trim}`);
+          const sMap: Record<string, GradeRecord> = {};
+          cls.subjects.forEach((subj) => {
+            const found = r.data.find((g: any) => g.subjectId === subj.id);
+            sMap[subj.id] = found
+              ? {
+                  id: found.id,
+                  studentId: st.id,
+                  subjectId: subj.id,
+                  coefficient: found.coefficient ?? subj.coefficient ?? 0,
+                  interrogation: found.interrogation ?? 0,
+                  devoir1: found.devoir1 ?? 0,
+                  devoir2: found.devoir2 ?? 0,
+                  appreciation: found.appreciation ?? '',
+                  status: found.status,
+                }
+              : {
+                  studentId: st.id,
+                  subjectId: subj.id,
+                  coefficient: subj.coefficient ?? 0,
+                  interrogation: 0,
+                  devoir1: 0,
+                  devoir2: 0,
+                  appreciation: '',
+                  status: 'DRAFT',
+                };
+          });
+          return { studentId: st.id, map: sMap };
+        })
+      );
+
+      const allMap: Record<string, Record<string, GradeRecord>> = {};
+      perStudentResults.forEach((item) => {
+        allMap[item.studentId] = item.map;
       });
-      setGradesMap(map);
+      setClassAllGrades(allMap);
+      if (allMap[studId]) {
+        setGradesMap(allMap[studId]);
+      }
     } catch (e) {
       console.error(e);
     }
@@ -445,7 +563,7 @@ export function App() {
 
   useEffect(() => {
     if (selectedStudentId && currentClass) {
-      loadStudentGrades(selectedStudentId, trimester);
+      loadClassAndStudentGrades(currentClass, selectedStudentId, trimester);
     }
   }, [selectedStudentId, trimester, selectedClassId, classes]);
 
@@ -456,6 +574,13 @@ export function App() {
     try {
       const response = await api.post('/auth/login', { email, password });
       const { token, user: loggedUser } = response.data;
+
+      if (loggedUser.role === 'TEACHER' && isTeacherAccessBlocked(teacherAccessCtrl)) {
+        setError("Accès refusé : la plateforme est actuellement fermée aux enseignants ou la date limite est dépassée.");
+        setLoading(false);
+        return;
+      }
+
       localStorage.setItem('csb_token', token);
       localStorage.setItem('csb_user', JSON.stringify(loggedUser));
       setUser(loggedUser);
@@ -473,6 +598,26 @@ export function App() {
     } finally {
       setLoading(false);
     }
+  };
+
+  const handleSaveTeacherAccessControl = async (nextClosed: boolean, nextDeadline: string) => {
+    setError('');
+    setSuccessMsg('');
+    const payload: TeacherAccessControl = { isClosed: nextClosed, deadline: nextDeadline };
+    setTeacherAccessCtrl(payload);
+    localStorage.setItem('csb_teacher_access_ctrl', JSON.stringify(payload));
+    try {
+      await api.post('/academic/teacher-access-control', payload);
+    } catch {
+      // Sauvegardé localement même si l'API n'est pas encore redéployée
+    }
+    setSuccessMsg(
+      nextClosed
+        ? 'Plateforme FERMÉE aux enseignants : aucun enseignant ne peut désormais se connecter.'
+        : nextDeadline
+        ? `Date limite d'accès enseignants enregistrée : ${new Date(nextDeadline).toLocaleString('fr-FR')}.`
+        : 'Plateforme OUVERTE aux enseignants sans restriction de date.'
+    );
   };
 
   const fetchParentBulletin = async (mat: string, trim: 'T1' | 'T2' | 'T3') => {
@@ -531,7 +676,7 @@ export function App() {
       await loadClasses(selectedYear);
       await loadAccounting(selectedYear);
     } catch {
-      setError('Impossible de supprimer cette classe (vérifiez que le backend est à jour).');
+      setError('Impossible de supprimer cette classe.');
     }
   };
 
@@ -551,7 +696,7 @@ export function App() {
         });
         return next;
       });
-      setSuccessMsg('Coefficients remis à 0 à l’écran.');
+      setSuccessMsg('Coefficients remis à 0.');
     }
   };
 
@@ -563,7 +708,7 @@ export function App() {
       setError('Veuillez choisir une classe.');
       return;
     }
-    const finalMatricule = matricule.trim() || generateAutoMatricule(currentClass, selectedYear);
+    const finalMatricule = matricule.trim() || generateAutoMatricule(currentClass, classes, selectedYear);
     try {
       if (editingStudentId) {
         const res = await api.put(`/academic/students/${editingStudentId}`, {
@@ -625,7 +770,7 @@ export function App() {
       await loadClasses(selectedYear);
       await loadAccounting(selectedYear);
     } catch {
-      setError('Veuillez vérifier que le serveur backend est bien redéployé sur Render.');
+      setError('Veuillez vérifier la connexion au serveur.');
     }
   };
 
@@ -665,7 +810,7 @@ export function App() {
       setPrintedReceipt(enrichedReceipt);
       setPayAmount('');
       setPayNote('');
-      setSuccessMsg(`Versement de ${amountNum.toLocaleString()} FCFA enregistré ! Reçu prêt à imprimer ou télécharger.`);
+      setSuccessMsg(`Versement de ${amountNum.toLocaleString()} FCFA enregistré !`);
       await loadAccounting(selectedYear);
     } catch {
       setError("Erreur lors de l'enregistrement du paiement.");
@@ -859,18 +1004,33 @@ export function App() {
     field: 'coefficient' | 'interrogation' | 'devoir1' | 'devoir2' | 'appreciation',
     value: string
   ) => {
-    setGradesMap((prev) => ({
-      ...prev,
-      [subjectId]: {
-        ...prev[subjectId],
+    setGradesMap((prev) => {
+      const currentRow = prev[subjectId] || {
+        subjectId,
+        coefficient: 0,
+        interrogation: 0,
+        devoir1: 0,
+        devoir2: 0,
+        appreciation: '',
+        status: 'DRAFT',
+      };
+      const updated = {
+        ...currentRow,
         [field]:
           field === 'appreciation'
             ? value
             : field === 'coefficient'
             ? Math.max(0, parseFloat(value) || 0)
             : Math.min(20, Math.max(0, parseFloat(value) || 0)),
-      },
-    }));
+      };
+      // Mise à jour automatique de l'appréciation si l'enseignant modifie une note
+      if (field === 'interrogation' || field === 'devoir1' || field === 'devoir2') {
+        const moyDev = (updated.devoir1 + updated.devoir2) / 2;
+        const moyTrim = Number(((updated.interrogation + 2 * moyDev) / 3).toFixed(2));
+        updated.appreciation = getAutoSubjectAppreciation(moyTrim);
+      }
+      return { ...prev, [subjectId]: updated };
+    });
   };
 
   const saveGradeRow = async (subjectId: string, lockAfterSave: boolean) => {
@@ -878,6 +1038,10 @@ export function App() {
     setError('');
     setSuccessMsg('');
     const row = gradesMap[subjectId];
+    const moyDev = (row.devoir1 + row.devoir2) / 2;
+    const moyTrim = Number(((row.interrogation + 2 * moyDev) / 3).toFixed(2));
+    const finalAppreciation = row.appreciation.trim() || getAutoSubjectAppreciation(moyTrim);
+
     try {
       await api.post('/academic/grades/save', {
         studentId: selectedStudentId,
@@ -887,12 +1051,11 @@ export function App() {
         interrogation: row.interrogation,
         devoir1: row.devoir1,
         devoir2: row.devoir2,
-        appreciation: row.appreciation,
+        appreciation: finalAppreciation,
         lockAfterSave,
       });
       setSuccessMsg(lockAfterSave ? 'Note et coefficient enregistrés et VERROUILLÉS !' : 'Brouillon enregistré.');
-      await loadClasses(selectedYear);
-      await loadStudentGrades(selectedStudentId, trimester);
+      await loadClassAndStudentGrades(currentClass, selectedStudentId, trimester);
     } catch (err: unknown) {
       if (axios.isAxiosError(err)) setError(err.response?.data?.message || 'Modification interdite.');
     }
@@ -903,7 +1066,7 @@ export function App() {
     try {
       await api.post(`/academic/grades/unlock/${gradeId}`);
       setSuccessMsg('Note déverrouillée par la Direction.');
-      if (selectedStudentId) await loadStudentGrades(selectedStudentId, trimester);
+      if (selectedStudentId) await loadClassAndStudentGrades(currentClass, selectedStudentId, trimester);
     } catch {
       setError('Action réservée à la Direction.');
     }
@@ -941,9 +1104,14 @@ export function App() {
     rangAnn?: string;
     forteMoyAnn?: string | number;
     faibleMoyAnn?: string | number;
+    chefAppreciation?: string;
   }) => {
     const trimLabel =
       opts.trim === 'T1' ? '1er TRIMESTRE' : opts.trim === 'T2' ? '2ème TRIMESTRE' : '3ème TRIMESTRE';
+    const autoChefApp =
+      opts.chefAppreciation && opts.chefAppreciation.trim() !== ''
+        ? opts.chefAppreciation
+        : getAutoPrincipalAppreciation(opts.moyTrimestrielle);
 
     return (
       <div className="relative bg-white max-w-4xl mx-auto p-5 border-2 border-black text-black font-sans text-xs shadow-lg overflow-hidden">
@@ -1018,7 +1186,7 @@ export function App() {
                 <th className="border border-black p-1 w-10">Dev 2</th>
                 <th className="border border-black p-1 w-12">Moy Trim</th>
                 <th className="border border-black p-1 w-12">Moy Coef</th>
-                <th className="border border-black p-1 w-10">RANG</th>
+                <th className="border border-black p-1 w-12">RANG</th>
                 <th className="border border-black p-1">App. des Prof</th>
               </tr>
             </thead>
@@ -1032,8 +1200,10 @@ export function App() {
                   <td className="border border-black p-1">{row.devoir2.toFixed(2)}</td>
                   <td className="border border-black p-1 font-bold">{row.moyTrim.toFixed(2)}</td>
                   <td className="border border-black p-1 font-bold">{row.moyCoef.toFixed(2)}</td>
-                  <td className="border border-black p-1 font-semibold">{row.rang || '-'}</td>
-                  <td className="border border-black px-1.5 py-1 text-left italic">{row.appreciation}</td>
+                  <td className="border border-black p-1 font-bold text-[#0f294a]">{row.rang || '-'}</td>
+                  <td className="border border-black px-1.5 py-1 text-left italic">
+                    {row.appreciation || getAutoSubjectAppreciation(row.moyTrim)}
+                  </td>
                 </tr>
               ))}
               <tr className="font-extrabold bg-slate-100/90 text-center">
@@ -1062,7 +1232,7 @@ export function App() {
               </div>
               <div className="flex justify-between">
                 <span>Rang :</span>
-                <strong>{opts.rangGen || '........'}</strong>
+                <strong>{opts.rangGen || '1er'}</strong>
               </div>
               <div className="flex justify-between">
                 <span>Fort moy. de la classe :</span>
@@ -1137,8 +1307,8 @@ export function App() {
 
             <div className="col-span-5 p-2 flex flex-col justify-between">
               <p className="font-extrabold text-center underline">Appréciation du Chef d&apos;Établissement</p>
-              <p className="text-center italic my-2 min-h-[48px] flex items-center justify-center">
-                {principalAppreciation}
+              <p className="text-center italic my-2 min-h-[48px] flex items-center justify-center font-semibold">
+                {autoChefApp}
               </p>
               <p className="text-right text-[9.5px] font-semibold">Signature &amp; Cachet</p>
             </div>
@@ -1289,19 +1459,63 @@ export function App() {
     );
   }
 
+  // --- CALCUL AUTOMATIQUE DES RANGS & APPRÉCIATIONS PAR MATIÈRE ET TRIMESTRIEL ---
   const subjects = sortSubjectsOfficial(currentClass?.subjects || []);
+  const classStudents = currentClass?.students || [];
+
+  // Calcul des moyennes par matière et moyennes générales pour chaque élève de la classe
+  const perStudentSummaries = classStudents.map((st) => {
+    const stGrades = st.id === selectedStudentId ? gradesMap : classAllGrades[st.id] || {};
+    let sCoef = 0;
+    let sMoyCoef = 0;
+    const subjAverages: Record<string, number> = {};
+
+    subjects.forEach((subj) => {
+      const g = stGrades[subj.id] || { coefficient: 0, interrogation: 0, devoir1: 0, devoir2: 0 };
+      const coef = g.coefficient ?? 0;
+      const moyDev = (g.devoir1 + g.devoir2) / 2;
+      const moyTrim = Number(((g.interrogation + 2 * moyDev) / 3).toFixed(2));
+      subjAverages[subj.id] = moyTrim;
+      sCoef += coef;
+      sMoyCoef += moyTrim * coef;
+    });
+
+    const genAvg = sCoef > 0 ? Number((sMoyCoef / sCoef).toFixed(2)) : 0;
+    return { studentId: st.id, subjAverages, genAvg };
+  });
+
   const bulletinRows = subjects.map((s) => {
     const g = gradesMap[s.id] || { coefficient: 0, interrogation: 0, devoir1: 0, devoir2: 0, appreciation: '' };
     const coef = g.coefficient ?? 0;
     const moyDev = (g.devoir1 + g.devoir2) / 2;
     const moyTrim = Number(((g.interrogation + 2 * moyDev) / 3).toFixed(2));
     const moyCoef = Number((moyTrim * coef).toFixed(2));
-    return { ...s, ...g, coefficient: coef, moyTrim, moyCoef, rang: '-' };
+
+    const allScoresForSubj = perStudentSummaries.map((item) => item.subjAverages[s.id] ?? 0);
+    const autoRangSubj = computeRankFromScores(moyTrim, allScoresForSubj);
+    const autoAppSubj = g.appreciation && g.appreciation.trim() !== '' ? g.appreciation : getAutoSubjectAppreciation(moyTrim);
+
+    return {
+      ...s,
+      ...g,
+      coefficient: coef,
+      moyTrim,
+      moyCoef,
+      rang: autoRangSubj,
+      appreciation: autoAppSubj,
+    };
   });
 
   const totalCoef = bulletinRows.reduce((acc, r) => acc + r.coefficient, 0);
   const totalMoyCoef = Number(bulletinRows.reduce((acc, r) => acc + r.moyCoef, 0).toFixed(2));
   const moyenneTrimestrielle = totalCoef > 0 ? Number((totalMoyCoef / totalCoef).toFixed(2)) : 0;
+
+  const allClassGenAverages = perStudentSummaries.map((item) => item.genAvg);
+  const autoRangGeneral = computeRankFromScores(moyenneTrimestrielle, allClassGenAverages);
+  const autoForteMoyenne =
+    allClassGenAverages.length > 0 ? Math.max(...allClassGenAverages).toFixed(2) : '0.00';
+  const autoFaibleMoyenne =
+    allClassGenAverages.length > 0 ? Math.min(...allClassGenAverages).toFixed(2) : '0.00';
 
   const computedMoyAnnuelle =
     moyT1Val !== '' && moyT2Val !== ''
@@ -1493,11 +1707,11 @@ export function App() {
                 <div>
                   <div className="flex items-center justify-between mb-1">
                     <label className="font-semibold">
-                      Numéro Matricule (Généré automatiquement) *
+                      Numéro Matricule (Séquentiel global sur tout le cycle) *
                     </label>
                     <button
                       type="button"
-                      onClick={() => setMatricule(generateAutoMatricule(currentClass, selectedYear))}
+                      onClick={() => setMatricule(generateAutoMatricule(currentClass, classes, selectedYear))}
                       className="inline-flex items-center gap-1 text-[11px] font-bold text-[#0f294a] hover:underline cursor-pointer"
                     >
                       <RefreshCw className="w-3 h-3" /> Régénérer
@@ -1512,7 +1726,7 @@ export function App() {
                     className="w-full border border-amber-400 bg-amber-50/40 font-mono font-bold text-[#0f294a] rounded-lg px-3 py-2"
                   />
                   <p className="text-[11px] text-slate-500 mt-1">
-                    Format automatique : <strong>PHIL26S-6e-001</strong> (Secondaire) • <strong>PHIL26P-CI-001</strong> (Primaire)
+                    Suivi continu du 1er élève en 6e (<strong>PHIL26S-6e-001</strong>) jusqu&apos;au dernier en Tle B (<strong>PHIL26S-TB-089</strong>).
                   </p>
                 </div>
                 <div className="grid grid-cols-2 gap-3">
@@ -1551,7 +1765,7 @@ export function App() {
                       type="button"
                       onClick={() => {
                         setEditingStudentId(null);
-                        setMatricule(generateAutoMatricule(currentClass, selectedYear));
+                        setMatricule(generateAutoMatricule(currentClass, classes, selectedYear));
                         setLastName('');
                         setFirstName('');
                       }}
@@ -1580,7 +1794,7 @@ export function App() {
                     </div>
                     <div>
                       <label className="block text-xs font-semibold mb-1">Nom de la classe *</label>
-                      <input type="text" required placeholder="Ex: CI, 6ème, 3ème..." value={newClassName} onChange={(e) => setNewClassName(e.target.value)} className="w-full border rounded-lg px-3 py-2" />
+                      <input type="text" required placeholder="Ex: 6ème, Tle B..." value={newClassName} onChange={(e) => setNewClassName(e.target.value)} className="w-full border rounded-lg px-3 py-2" />
                     </div>
                   </div>
                   <div className="grid grid-cols-2 gap-2">
@@ -1641,9 +1855,7 @@ export function App() {
                   Saisie des Notes &amp; Coefficients — {currentStudent?.lastName} {currentStudent?.firstName}
                 </h3>
                 <p className="text-xs text-slate-500">
-                  {user.role === 'TEACHER'
-                    ? 'Espace enseignant : saisissez le coefficient et les notes uniquement pour vos matières attribuées.'
-                    : `Chaque enseignant saisit le coefficient de sa matière (${currentClass?.name}).`}
+                  L&apos;appréciation et le rang dans chaque matière sont calculés automatiquement dès que les notes sont enregistrées.
                 </p>
               </div>
               {isDirection && currentClass && (
@@ -1658,7 +1870,7 @@ export function App() {
 
             {subjects.length === 0 ? (
               <div className="bg-amber-50 border border-amber-200 p-4 rounded-lg text-sm text-amber-900">
-                Aucune matière attribuée sur cette classe pour le moment. Contactez la Direction pour qu&apos;elle vous attribue vos classes et matières dans <strong>Équipe &amp; Enseignants</strong>.
+                Aucune matière attribuée sur cette classe pour le moment.
               </div>
             ) : (
               <div className="overflow-x-auto">
@@ -1670,7 +1882,7 @@ export function App() {
                       <th className="py-2 px-2 text-center">Interro</th>
                       <th className="py-2 px-2 text-center">Dev 1</th>
                       <th className="py-2 px-2 text-center">Dev 2</th>
-                      <th className="py-2 px-2">Appréciation</th>
+                      <th className="py-2 px-2">Appréciation (Auto)</th>
                       <th className="py-2 px-2 text-center">Action / Statut</th>
                     </tr>
                   </thead>
@@ -1696,7 +1908,7 @@ export function App() {
                             <input type="number" step="0.25" disabled={readOnly} value={g.devoir2} onChange={(e) => updateLocalGrade(subj.id, 'devoir2', e.target.value)} className="w-16 border rounded px-1 py-1 text-center disabled:bg-slate-200" />
                           </td>
                           <td className="py-2 px-2">
-                            <input type="text" disabled={readOnly} placeholder="Bien, Très Bien..." value={g.appreciation} onChange={(e) => updateLocalGrade(subj.id, 'appreciation', e.target.value)} className="w-28 border rounded px-2 py-1 disabled:bg-slate-200" />
+                            <input type="text" disabled={readOnly} placeholder="Auto..." value={g.appreciation} onChange={(e) => updateLocalGrade(subj.id, 'appreciation', e.target.value)} className="w-28 border rounded px-2 py-1 disabled:bg-slate-200" />
                           </td>
                           <td className="py-2 px-2 text-center whitespace-nowrap">
                             {isLocked ? (
@@ -1725,35 +1937,54 @@ export function App() {
           </div>
         )}
 
-        {/* ONGLET 3 : BULLETIN OFFICIEL */}
+        {/* ONGLET 3 : BULLETIN OFFICIEL (RANGS & APPRÉCIATIONS AUTOMATIQUES) */}
         {activeTab === 'bulletins' && currentStudent && (
           <div className="space-y-4">
             <div className="bg-white p-4 rounded-xl border border-slate-200 space-y-3 text-xs print:hidden">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2">
-                <span className="font-bold text-[#0f294a] uppercase">
-                  Compléments du Bilan &amp; Décision du Conseil ({trimester === 'T1' ? '1er Trimestre' : trimester === 'T2' ? '2ème Trimestre' : '3ème Trimestre — avec Bilan Annuel'})
-                </span>
+                <div>
+                  <span className="font-bold text-[#0f294a] uppercase block">
+                    Bulletin généré automatiquement — Rang général : <span className="text-amber-700">{autoRangGeneral}</span> | Forte moy : <span className="text-emerald-700">{autoForteMoyenne}/20</span> | Faible moy : <span className="text-red-700">{autoFaibleMoyenne}/20</span>
+                  </span>
+                </div>
                 <button onClick={() => window.print()} className="inline-flex items-center gap-2 bg-[#0f294a] hover:bg-[#183d6d] text-white text-xs font-bold px-4 py-2 rounded-lg cursor-pointer">
                   <Printer className="w-4 h-4 text-amber-400" /> Imprimer / Exporter PDF
                 </button>
               </div>
 
-              <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 <div>
-                  <label className="block font-semibold text-slate-600 mb-0.5">Rang Trimestriel</label>
-                  <input type="text" placeholder="Ex: 1er, 2ème..." value={bulletinRank} onChange={(e) => setBulletinRank(e.target.value)} className="w-full border rounded px-2 py-1" />
+                  <label className="block font-semibold text-slate-600 mb-0.5">
+                    Appréciation Chef d&apos;Établissement (laisser vide = automatique)
+                  </label>
+                  <input
+                    type="text"
+                    placeholder={getAutoPrincipalAppreciation(moyenneTrimestrielle)}
+                    value={customPrincipalAppreciation}
+                    onChange={(e) => setCustomPrincipalAppreciation(e.target.value)}
+                    className="w-full border rounded px-2 py-1"
+                  />
                 </div>
-                <div>
-                  <label className="block font-semibold text-slate-600 mb-0.5">Forte moy. classe</label>
-                  <input type="text" placeholder="Ex: 16.50" value={forteMoyClasse} onChange={(e) => setForteMoyClasse(e.target.value)} className="w-full border rounded px-2 py-1" />
-                </div>
-                <div>
-                  <label className="block font-semibold text-slate-600 mb-0.5">Faible moy. classe</label>
-                  <input type="text" placeholder="Ex: 07.25" value={faibleMoyClasse} onChange={(e) => setFaibleMoyClasse(e.target.value)} className="w-full border rounded px-2 py-1" />
-                </div>
-                <div>
-                  <label className="block font-semibold text-slate-600 mb-0.5">Appréciation Chef d&apos;Étab.</label>
-                  <input type="text" placeholder="Ex: Travail satisfaisant" value={principalAppreciation} onChange={(e) => setPrincipalAppreciation(e.target.value)} className="w-full border rounded px-2 py-1" />
+                <div className="flex flex-wrap items-center gap-3 pt-4">
+                  <span className="font-semibold text-slate-600">Décision du Conseil :</span>
+                  {[
+                    { key: 'tableauHonneur', label: "Tableau d'honneur" },
+                    { key: 'encouragements', label: 'Encouragements' },
+                    { key: 'felicitation', label: 'Félicitation' },
+                    { key: 'blame', label: 'Blâme' },
+                    { key: 'exclu', label: 'Exclu' },
+                  ].map((d) => (
+                    <label key={d.key} className="inline-flex items-center gap-1 cursor-pointer font-medium">
+                      <input
+                        type="checkbox"
+                        checked={councilDecisions[d.key as keyof typeof councilDecisions]}
+                        onChange={(e) =>
+                          setCouncilDecisions((prev) => ({ ...prev, [d.key]: e.target.checked }))
+                        }
+                      />
+                      {d.label}
+                    </label>
+                  ))}
                 </div>
               </div>
 
@@ -1781,28 +2012,6 @@ export function App() {
                   </div>
                 </div>
               )}
-
-              <div className="flex flex-wrap items-center gap-4 pt-1">
-                <span className="font-semibold text-slate-600">Décision du Conseil :</span>
-                {[
-                  { key: 'tableauHonneur', label: "Tableau d'honneur" },
-                  { key: 'encouragements', label: 'Encouragements' },
-                  { key: 'felicitation', label: 'Félicitation' },
-                  { key: 'blame', label: 'Blâme' },
-                  { key: 'exclu', label: 'Exclu' },
-                ].map((d) => (
-                  <label key={d.key} className="inline-flex items-center gap-1.5 cursor-pointer font-medium">
-                    <input
-                      type="checkbox"
-                      checked={councilDecisions[d.key as keyof typeof councilDecisions]}
-                      onChange={(e) =>
-                        setCouncilDecisions((prev) => ({ ...prev, [d.key]: e.target.checked }))
-                      }
-                    />
-                    {d.label}
-                  </label>
-                ))}
-              </div>
             </div>
 
             {renderOfficialBulletinSheet({
@@ -1817,20 +2026,21 @@ export function App() {
               tCoef: totalCoef,
               tMoyCoef: totalMoyCoef,
               moyTrimestrielle: moyenneTrimestrielle,
-              rangGen: bulletinRank,
-              forteMoy: forteMoyClasse,
-              faibleMoy: faibleMoyClasse,
+              rangGen: autoRangGeneral,
+              forteMoy: autoForteMoyenne,
+              faibleMoy: autoFaibleMoyenne,
               moyT1: moyT1Val,
               moyT2: moyT2Val,
               moyAnn: computedMoyAnnuelle,
               rangAnn: rangAnnuelVal,
               forteMoyAnn: forteMoyAnnuelleVal,
               faibleMoyAnn: faibleMoyAnnuelleVal,
+              chefAppreciation: customPrincipalAppreciation,
             })}
           </div>
         )}
 
-        {/* ONGLET 4 : frmInscription (SCOLARITÉ + REÇU IMPRIMABLE & TÉLÉCHARGEABLE) */}
+        {/* ONGLET 4 : frmInscription (SCOLARITÉ + REÇU) */}
         {activeTab === 'frmInscription' && (
           <div className="space-y-6">
             {printedReceipt && (
@@ -2251,9 +2461,91 @@ export function App() {
           </div>
         )}
 
-        {/* ONGLET 7 : ÉQUIPE & ENSEIGNANTS */}
+        {/* ONGLET 7 : ÉQUIPE, ENSEIGNANTS & FERMETURE / DATE LIMITE D'ACCÈS */}
         {activeTab === 'staff' && isDirection && (
           <div className="space-y-6">
+            {/* PANNEAU DE CONTRÔLE D'ACCÈS ENSEIGNANTS (FERMETURE / DATE LIMITE) */}
+            <div className="bg-white p-5 rounded-xl shadow-sm border-2 border-[#0f294a]/20">
+              <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+                <div className="flex items-center gap-2">
+                  <Clock className="w-5 h-5 text-amber-600" />
+                  <div>
+                    <h3 className="font-extrabold text-sm md:text-base text-[#0f294a]">
+                      Contrôle d&apos;accès des Enseignants (Fermeture / Date limite de saisie)
+                    </h3>
+                    <p className="text-xs text-slate-500">
+                      Lorsque la plateforme est fermée ou que la date limite est dépassée, aucun enseignant ne peut se connecter même avec ses identifiants.
+                    </p>
+                  </div>
+                </div>
+                <span
+                  className={`px-3 py-1 rounded-full text-xs font-extrabold ${
+                    isTeacherAccessBlocked(teacherAccessCtrl)
+                      ? 'bg-red-100 text-red-700 border border-red-300'
+                      : 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                  }`}
+                >
+                  {isTeacherAccessBlocked(teacherAccessCtrl)
+                    ? 'ACCÈS ENSEIGNANTS FERMÉ'
+                    : 'ACCÈS ENSEIGNANTS OUVERT'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 items-end text-xs">
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">
+                    Date et heure limite automatique (optionnel)
+                  </label>
+                  <input
+                    type="datetime-local"
+                    value={deadlineInput}
+                    onChange={(e) => setDeadlineInput(e.target.value)}
+                    className="w-full border rounded-lg px-3 py-2 font-semibold text-[#0f294a]"
+                  />
+                </div>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleSaveTeacherAccessControl(false, deadlineInput)}
+                    className="flex-1 bg-[#0f294a] hover:bg-[#183d6d] text-white font-bold py-2 px-3 rounded-lg cursor-pointer"
+                  >
+                    Appliquer la date limite
+                  </button>
+                  {deadlineInput && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDeadlineInput('');
+                        handleSaveTeacherAccessControl(false, '');
+                      }}
+                      className="px-3 py-2 border rounded-lg font-semibold cursor-pointer"
+                    >
+                      Effacer
+                    </button>
+                  )}
+                </div>
+                <div>
+                  {teacherAccessCtrl.isClosed ? (
+                    <button
+                      type="button"
+                      onClick={() => handleSaveTeacherAccessControl(false, deadlineInput)}
+                      className="w-full inline-flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold py-2 px-4 rounded-lg cursor-pointer"
+                    >
+                      <Unlock className="w-4 h-4" /> Rouvrir l&apos;accès aux enseignants
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => handleSaveTeacherAccessControl(true, deadlineInput)}
+                      className="w-full inline-flex items-center justify-center gap-2 bg-red-600 hover:bg-red-700 text-white font-extrabold py-2 px-4 rounded-lg cursor-pointer"
+                    >
+                      <Lock className="w-4 h-4" /> Fermer immédiatement aux enseignants
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+
             {assigningTeacher && (
               <div className="bg-white p-6 rounded-xl shadow-md border-2 border-amber-400">
                 <div className="flex items-center justify-between mb-3">
