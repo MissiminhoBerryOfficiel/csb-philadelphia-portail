@@ -186,34 +186,12 @@ const sortSubjectsOfficial = <T extends { code?: string; name: string }>(list: T
   });
 };
 
-// Détecte les classes à partir de la 2nde jusqu'à la Terminale (2nde, 1ère, Tle)
-const isSecondCycleClass = (className?: string): boolean => {
-  if (!className) return false;
-  const norm = className
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase()
-    .trim();
-  return /^(2nde|2de|2e|seconde|1ere|1re|1e|premiere|tle|terminale|t\s*[a-z0-9]*$)/i.test(norm);
-};
-
-// Supprime Anglais et Espagnol à partir de la 2nde jusqu'à Tle
+// Conserve toutes les matières (y compris LV1 et LV2 de la 2nde à la Tle) selon l'ordre officiel
 const filterSubjectsForClass = <T extends { code?: string; name: string }>(
   list: T[],
-  className?: string
+  _className?: string
 ): T[] => {
-  const sorted = sortSubjectsOfficial(list);
-  if (!isSecondCycleClass(className)) return sorted;
-  return sorted.filter((subj) => {
-    const code = (subj.code || '').toUpperCase();
-    const normName = subj.name
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .toLowerCase();
-    const isAnglais = code === 'LV1_ANG' || normName.includes('anglais');
-    const isEspagnol = code === 'LV2_ESP' || normName.includes('espagnol');
-    return !isAnglais && !isEspagnol;
-  });
+  return sortSubjectsOfficial(list);
 };
 
 const formatClassShortCode = (className: string): string => {
@@ -886,7 +864,6 @@ export function App() {
     }
   };
 
-  // Étape 1 : Demande de confirmation (Oui / Non)
   const handleRequestPaymentConfirm = (e: React.FormEvent) => {
     e.preventDefault();
     if (!payStudentId || !payAmount) return;
@@ -894,7 +871,6 @@ export function App() {
     setShowPaymentConfirm(true);
   };
 
-  // Étape 2 : Validation définitive après confirmation "Oui"
   const executeConfirmedPayment = async () => {
     if (!payStudentId || !payAmount) return;
     setShowPaymentConfirm(false);
@@ -1667,7 +1643,6 @@ export function App() {
     );
   }
 
-  // Filtrage des disciplines (supprime Anglais et Espagnol de la 2nde à Tle)
   const subjects = filterSubjectsForClass(currentClass?.subjects || [], currentClass?.name);
   const classStudents = currentClass?.students || [];
 
@@ -2289,7 +2264,6 @@ export function App() {
         {/* ONGLET 4 : frmInscription (SCOLARITÉ + CONFIRMATION OUI/NON + REÇU 2 COUPONS A4 + RÉDUCTIONS) */}
         {activeTab === 'frmInscription' && (
           <div className="space-y-6">
-            {/* BOÎTE DE CONFIRMATION OUI / NON AVANT ENCAISSEMENT */}
             {showPaymentConfirm && pendingPayStudentObj && (
               <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4 print:hidden">
                 <div className="bg-white max-w-md w-full rounded-2xl shadow-2xl border-2 border-[#0f294a] overflow-hidden">
@@ -2350,7 +2324,6 @@ export function App() {
               </div>
             )}
 
-            {/* REÇU SUR 2 COUPONS (FORMAT A4) */}
             {printedReceipt && (
               <div className="bg-slate-50 max-w-3xl mx-auto p-5 border-2 border-slate-400 rounded-xl shadow-lg space-y-3">
                 <div className="flex items-center justify-between text-xs font-bold text-[#0f294a] print:hidden">
@@ -2391,7 +2364,6 @@ export function App() {
             )}
 
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 print:hidden">
-              {/* BLOC ENCAISSEMENT */}
               <div className="bg-white p-6 rounded-xl shadow-sm border border-slate-200">
                 <h3 className="font-bold text-lg text-[#0f294a] mb-3 flex items-center gap-2">
                   <Wallet className="w-5 h-5 text-emerald-600" /> frmInscription — Encaisser un versement ({selectedYear})
@@ -2441,7 +2413,6 @@ export function App() {
                 </form>
               </div>
 
-              {/* ESPACE RÉDUCTIONS : FAMILLE NOMBREUSE / INSCRIPTION ANTICIPÉE */}
               <div className="bg-white p-6 rounded-xl shadow-sm border-2 border-amber-400/70">
                 <h3 className="font-bold text-base text-[#0f294a] mb-1 flex items-center gap-2">
                   <Percent className="w-5 h-5 text-amber-600" /> Espace Réductions (Famille Nombreuse / Inscription Anticipée)
