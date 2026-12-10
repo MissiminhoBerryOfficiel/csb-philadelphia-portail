@@ -194,6 +194,17 @@ const filterSubjectsForClass = <T extends { code?: string; name: string }>(
   return sortSubjectsOfficial(list);
 };
 
+// Identifie les classes du second cycle de la 2nde à la Tle
+const isSecondCycle2ndeToTle = (className?: string): boolean => {
+  if (!className) return false;
+  const normalized = className
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+    .toLowerCase();
+  return /^(2nde|2de|seconde|1ere|1re|premiere|tle|t[a-z0-9]*|terminale)/i.test(normalized);
+};
+
 const formatClassShortCode = (className: string): string => {
   const clean = className
     .normalize('NFD')
@@ -553,6 +564,7 @@ export function App() {
   const loadClassAndStudentGrades = async (cls: SchoolClass | undefined, studId: string, trim: 'T1' | 'T2' | 'T3') => {
     if (!cls || !studId) return;
     const classSubjects = filterSubjectsForClass(cls.subjects || [], cls.name);
+    const is2ndeToTle = isSecondCycle2ndeToTle(cls.name);
     try {
       const perStudentResults = await Promise.all(
         cls.students.map(async (st) => {
@@ -565,7 +577,7 @@ export function App() {
                   id: found.id,
                   studentId: st.id,
                   subjectId: subj.id,
-                  coefficient: found.coefficient ?? subj.coefficient ?? 0,
+                  coefficient: found.coefficient ?? (is2ndeToTle ? 0 : 0),
                   interrogation: found.interrogation ?? 0,
                   devoir1: found.devoir1 ?? 0,
                   devoir2: found.devoir2 ?? 0,
@@ -575,7 +587,7 @@ export function App() {
               : {
                   studentId: st.id,
                   subjectId: subj.id,
-                  coefficient: subj.coefficient ?? 0,
+                  coefficient: 0,
                   interrogation: 0,
                   devoir1: 0,
                   devoir2: 0,
@@ -1645,6 +1657,7 @@ export function App() {
 
   const subjects = filterSubjectsForClass(currentClass?.subjects || [], currentClass?.name);
   const classStudents = currentClass?.students || [];
+  const is2ndeToTle = isSecondCycle2ndeToTle(currentClass?.name);
 
   const perStudentSummaries = classStudents.map((st) => {
     const stGrades = st.id === selectedStudentId ? gradesMap : classAllGrades[st.id] || {};
@@ -2076,7 +2089,9 @@ export function App() {
                   Saisie des Notes &amp; Coefficients — {currentStudent?.lastName} {currentStudent?.firstName}
                 </h3>
                 <p className="text-xs text-slate-500">
-                  L&apos;appréciation et le rang dans chaque matière sont calculés automatiquement dès que les notes sont enregistrées.
+                  {is2ndeToTle
+                    ? 'Classe de 2nde à Tle : saisissez librement le coefficient de chaque matière dans la case Coef.'
+                    : "Saisissez le coefficient dans la case Coef. L'appréciation et le rang sont calculés automatiquement."}
                 </p>
               </div>
               {isDirection && currentClass && (
@@ -2112,12 +2127,22 @@ export function App() {
                       const g = gradesMap[subj.id] || { coefficient: 0, interrogation: 0, devoir1: 0, devoir2: 0, appreciation: '', status: 'DRAFT' };
                       const isLocked = g.status === 'LOCKED' || g.status === 'VALIDATED';
                       const readOnly = isLocked && !isDirection;
+                      const canEditCoef = user?.role === 'TEACHER' || isDirection || !isLocked || is2ndeToTle;
 
                       return (
                         <tr key={subj.id} className={isLocked ? 'bg-slate-50' : ''}>
                           <td className="py-2 px-2 font-semibold text-[#0f294a]">{subj.name}</td>
                           <td className="py-2 px-2 text-center">
-                            <input type="number" step="1" min="0" disabled={readOnly} value={g.coefficient} onChange={(e) => updateLocalGrade(subj.id, 'coefficient', e.target.value)} className="w-14 border border-amber-400 bg-amber-50/40 font-bold text-[#0f294a] rounded px-1 py-1 text-center disabled:bg-slate-200" />
+                            <input
+                              type="number"
+                              step="0.5"
+                              min="0"
+                              disabled={!canEditCoef}
+                              placeholder="Coef"
+                              value={g.coefficient === 0 ? '' : g.coefficient}
+                              onChange={(e) => updateLocalGrade(subj.id, 'coefficient', e.target.value)}
+                              className="w-16 border border-amber-400 bg-white font-bold text-[#0f294a] rounded px-1.5 py-1 text-center disabled:bg-slate-200"
+                            />
                           </td>
                           <td className="py-2 px-2 text-center">
                             <input type="number" step="0.25" disabled={readOnly} value={g.interrogation} onChange={(e) => updateLocalGrade(subj.id, 'interrogation', e.target.value)} className="w-16 border rounded px-1 py-1 text-center disabled:bg-slate-200" />
@@ -2135,11 +2160,11 @@ export function App() {
                             {isLocked ? (
                               <div className="inline-flex items-center gap-1">
                                 <span className="inline-flex items-center gap-1 text-xs font-bold text-amber-700 bg-amber-100 px-2 py-1 rounded"><Lock className="w-3 h-3" /> Verrouillé</span>
+                                {(isDirection || user?.role === 'TEACHER') && (
+                                  <button onClick={() => saveGradeRow(subj.id, true)} className="p-1 bg-[#0f294a] text-white rounded cursor-pointer" title="Enregistrer"><Save className="w-3.5 h-3.5" /></button>
+                                )}
                                 {isDirection && (
-                                  <>
-                                    <button onClick={() => saveGradeRow(subj.id, true)} className="p-1 bg-[#0f294a] text-white rounded cursor-pointer"><Save className="w-3.5 h-3.5" /></button>
-                                    <button onClick={() => unlockGradeRow(g.id)} className="p-1 bg-emerald-600 text-white rounded cursor-pointer"><Unlock className="w-3.5 h-3.5" /></button>
-                                  </>
+                                  <button onClick={() => unlockGradeRow(g.id)} className="p-1 bg-emerald-600 text-white rounded cursor-pointer" title="Déverrouiller"><Unlock className="w-3.5 h-3.5" /></button>
                                 )}
                               </div>
                             ) : (
@@ -2261,7 +2286,7 @@ export function App() {
           </div>
         )}
 
-        {/* ONGLET 4 : frmInscription (SCOLARITÉ + CONFIRMATION OUI/NON + REÇU 2 COUPONS A4 + RÉDUCTIONS) */}
+        {/* ONGLET 4 : frmInscription */}
         {activeTab === 'frmInscription' && (
           <div className="space-y-6">
             {showPaymentConfirm && pendingPayStudentObj && (
