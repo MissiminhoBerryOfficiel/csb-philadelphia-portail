@@ -186,6 +186,36 @@ const sortSubjectsOfficial = <T extends { code?: string; name: string }>(list: T
   });
 };
 
+// Détecte les classes à partir de la 2nde jusqu'à la Terminale (2nde, 1ère, Tle)
+const isSecondCycleClass = (className?: string): boolean => {
+  if (!className) return false;
+  const norm = className
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+  return /^(2nde|2de|2e|seconde|1ere|1re|1e|premiere|tle|terminale|t\s*[a-z0-9]*$)/i.test(norm);
+};
+
+// Supprime Anglais et Espagnol à partir de la 2nde jusqu'à Tle
+const filterSubjectsForClass = <T extends { code?: string; name: string }>(
+  list: T[],
+  className?: string
+): T[] => {
+  const sorted = sortSubjectsOfficial(list);
+  if (!isSecondCycleClass(className)) return sorted;
+  return sorted.filter((subj) => {
+    const code = (subj.code || '').toUpperCase();
+    const normName = subj.name
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase();
+    const isAnglais = code === 'LV1_ANG' || normName.includes('anglais');
+    const isEspagnol = code === 'LV2_ESP' || normName.includes('espagnol');
+    return !isAnglais && !isEspagnol;
+  });
+};
+
 const formatClassShortCode = (className: string): string => {
   const clean = className
     .normalize('NFD')
@@ -365,9 +395,9 @@ export function App() {
   const [payType, setPayType] = useState('SCOLARITE - 1ERE TRANCHE');
   const [payMethod, setPayMethod] = useState('ESPECES');
   const [payNote, setPayNote] = useState('');
+  const [showPaymentConfirm, setShowPaymentConfirm] = useState(false);
   const [printedReceipt, setPrintedReceipt] = useState<any | null>(null);
 
-  // États Réductions / Famille Nombreuse / Inscription Anticipée
   const [discountsMap, setDiscountsMap] = useState<Record<string, StudentDiscountRecord>>({});
   const [discStudentId, setDiscStudentId] = useState('');
   const [discReason, setDiscReason] = useState('FAMILLE NOMBREUSE (FRATRIE)');
@@ -467,7 +497,7 @@ export function App() {
       const res = await api.get(`/academic/classes?year=${encodeURIComponent(yr)}`);
       const sortedClasses: SchoolClass[] = res.data.map((c: SchoolClass) => ({
         ...c,
-        subjects: sortSubjectsOfficial(c.subjects || []),
+        subjects: filterSubjectsForClass(c.subjects || [], c.name),
       }));
       setClasses(sortedClasses);
 
@@ -544,12 +574,13 @@ export function App() {
 
   const loadClassAndStudentGrades = async (cls: SchoolClass | undefined, studId: string, trim: 'T1' | 'T2' | 'T3') => {
     if (!cls || !studId) return;
+    const classSubjects = filterSubjectsForClass(cls.subjects || [], cls.name);
     try {
       const perStudentResults = await Promise.all(
         cls.students.map(async (st) => {
           const r = await api.get(`/academic/grades/${st.id}/${trim}`);
           const sMap: Record<string, GradeRecord> = {};
-          cls.subjects.forEach((subj) => {
+          classSubjects.forEach((subj) => {
             const found = r.data.find((g: any) => g.subjectId === subj.id);
             sMap[subj.id] = found
               ? {
@@ -697,7 +728,17 @@ export function App() {
     setParentLoading(true);
     try {
       const res = await api.get(`/report-cards/public/${encodeURIComponent(mat.trim())}?trimester=${trim}`);
-      setParentBulletin({ ...res.data, rows: sortSubjectsOfficial(res.data.rows || []) });
+      const filteredRows = filterSubjectsForClass(res.data.rows || [], res.data.student?.className);
+      const tCoef = filteredRows.reduce((acc: number, r: any) => acc + (r.coefficient || 0), 0);
+      const tMoyCoef = Number(filteredRows.reduce((acc: number, r: any) => acc + (r.moyCoef || 0), 0).toFixed(2));
+      const moyTrim = tCoef > 0 ? Number((tMoyCoef / tCoef).toFixed(2)) : res.data.moyenneTrimestrielle;
+      setParentBulletin({
+        ...res.data,
+        rows: filteredRows,
+        totalCoef: tCoef,
+        totalMoyCoef: tMoyCoef,
+        moyenneTrimestrielle: moyTrim,
+      });
     } catch (err: unknown) {
       setParentBulletin(null);
       if (axios.isAxiosError(err)) setError(err.response?.data?.message || 'Matricule introuvable.');
@@ -845,9 +886,18 @@ export function App() {
     }
   };
 
-  const handleRecordPayment = async (e: React.FormEvent) => {
+  // Étape 1 : Demande de confirmation (Oui / Non)
+  const handleRequestPaymentConfirm = (e: React.FormEvent) => {
     e.preventDefault();
     if (!payStudentId || !payAmount) return;
+    setError('');
+    setShowPaymentConfirm(true);
+  };
+
+  // Étape 2 : Validation définitive après confirmation "Oui"
+  const executeConfirmedPayment = async () => {
+    if (!payStudentId || !payAmount) return;
+    setShowPaymentConfirm(false);
     setError('');
     setSuccessMsg('');
     try {
@@ -884,61 +934,77 @@ export function App() {
       setPrintedReceipt(enrichedReceipt);
       setPayAmount('');
       setPayNote('');
-      setSuccessMsg(`Versement de ${amountNum.toLocaleString()} FCFA enregistré !`);
+      setSuccessMsg(`Versement de ${amountNum.toLocaleString()} FCFA enregistré et reçu (2 coupons A4) généré !`);
       await loadAccounting(selectedYear);
     } catch {
       setError("Erreur lors de l'enregistrement du paiement.");
     }
   };
 
+  const buildSingleCouponHtml = (rec: any, couponLabel: string) => `
+    <div style="border:2px solid #000;padding:12px 16px;font-family:Arial,sans-serif;font-size:11.5px;color:#000;background:#fff;">
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;border-bottom:2px solid #000;padding-bottom:6px;margin-bottom:8px;">
+        <div>
+          <div style="font-size:9.5px;font-weight:bold;text-transform:uppercase;">RÉPUBLIQUE DU BÉNIN</div>
+          <div style="font-size:13px;font-weight:900;text-transform:uppercase;">COMPLEXE SCOLAIRE BILINGUE PHILADELPHIA</div>
+          <div style="font-size:10px;">Golo-Lohoussa (Abomey-Calavi) — 09 BP : 238 Cotonou • Tél : 01 97 95 75 63 / 01 61 31 99 68</div>
+        </div>
+        <div style="text-align:right;">
+          <div style="border:1.5px solid #000;padding:3px 8px;font-weight:bold;background:#f1f5f9;font-size:11px;">
+            REÇU N° ${rec.receiptNumber}
+          </div>
+          <div style="font-size:9.5px;font-weight:bold;margin-top:3px;color:#0f294a;">${couponLabel}</div>
+          <div style="font-size:9.5px;">Année : ${selectedYear} • Date : ${new Date(rec.paidAt || Date.now()).toLocaleDateString('fr-FR')}</div>
+        </div>
+      </div>
+      <div style="margin-bottom:6px;">
+        <strong>Élève :</strong> <span style="text-transform:uppercase;font-weight:bold;">${rec.student?.lastName || ''} ${rec.student?.firstName || ''}</span>
+        &nbsp;|&nbsp; <strong>Matricule :</strong> <strong>${rec.student?.matricule || ''}</strong>
+        &nbsp;|&nbsp; <strong>Classe :</strong> <strong>${rec.student?.class?.name || ''}</strong>
+        &nbsp;|&nbsp; <strong>Mode :</strong> <strong>${rec.paymentMethod}</strong>
+      </div>
+      <table style="width:100%;border-collapse:collapse;font-size:11px;">
+        <thead>
+          <tr style="background:#f1f5f9;">
+            <th style="border:1px solid #000;padding:4px 8px;text-align:left;">Libellé / Tranche</th>
+            <th style="border:1px solid #000;padding:4px 8px;text-align:right;">Montant</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td style="border:1px solid #000;padding:4px 8px;font-weight:bold;">${rec.paymentType}</td>
+            <td style="border:1px solid #000;padding:4px 8px;text-align:right;font-weight:900;font-size:12px;">${Number(rec.amount).toLocaleString()} FCFA</td>
+          </tr>
+          ${rec.discountAmount > 0 ? `<tr><td style="border:1px solid #000;padding:3px 8px;">Réduction (${rec.discountReason})</td><td style="border:1px solid #000;padding:3px 8px;text-align:right;">- ${Number(rec.discountAmount).toLocaleString()} FCFA</td></tr>` : ''}
+          ${rec.remainingAfter !== undefined ? `<tr><td style="border:1px solid #000;padding:3px 8px;">Reste à payer sur l'année</td><td style="border:1px solid #000;padding:3px 8px;text-align:right;font-weight:bold;">${Number(rec.remainingAfter).toLocaleString()} FCFA</td></tr>` : ''}
+        </tbody>
+      </table>
+      <div style="display:flex;justify-content:space-between;margin-top:12px;font-size:10.5px;">
+        <span>Signature Parent / Élève</span>
+        <strong>La Comptabilité / Direction CSB PHILADELPHIA</strong>
+      </div>
+    </div>
+  `;
+
   const handleDownloadReceiptFile = (rec: any) => {
     const htmlContent = `<!DOCTYPE html>
 <html lang="fr">
 <head>
   <meta charset="UTF-8" />
-  <title>Recu_${rec.receiptNumber}</title>
+  <title>Recu_2Coupons_${rec.receiptNumber}</title>
   <style>
-    body { font-family: Arial, sans-serif; padding: 30px; color: #000; }
-    .box { max-width: 680px; margin: auto; border: 2px solid #000; padding: 20px; }
-    .header { display: flex; justify-content: space-between; border-bottom: 2px solid #000; padding-bottom: 10px; margin-bottom: 15px; }
-    .title { font-size: 16px; font-weight: bold; text-transform: uppercase; }
-    .badge { border: 1px solid #000; padding: 6px 10px; font-weight: bold; background: #f1f5f9; }
-    table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 13px; }
-    th, td { border: 1px solid #000; padding: 8px; text-align: left; }
-    .right { text-align: right; }
-    .footer { display: flex; justify-content: space-between; margin-top: 30px; font-size: 12px; }
+    @page { size: A4 portrait; margin: 10mm; }
+    body { font-family: Arial, sans-serif; margin: 0; padding: 10px; color: #000; }
+    .page-a4 { max-width: 190mm; margin: auto; display: flex; flex-direction: column; justify-content: space-between; min-height: 270mm; }
+    .cut-line { border-top: 2px dashed #475569; margin: 12px 0; position: relative; text-align: center; }
+    .cut-label { background: #fff; padding: 0 8px; font-size: 9.5px; color: #475569; position: relative; top: -8px; }
   </style>
 </head>
 <body onload="window.print()">
-  <div class="box">
-    <div class="header">
-      <div>
-        <div style="font-size:11px;font-weight:bold;">REPUBLIQUE DU BENIN</div>
-        <div class="title">COMPLEXE SCOLAIRE BILINGUE PHILADELPHIA</div>
-        <div style="font-size:11px;">Sis à Golo-Lohoussa (Abomey-Calavi) — 09 BP : 238 Cotonou</div>
-        <div style="font-size:11px;">Tél : 01 97 95 75 63 / 01 61 31 99 68 • philavin2@gmail.com</div>
-      </div>
-      <div class="badge">RECU N° ${rec.receiptNumber}<br/><span style="font-size:11px;">Année : ${selectedYear}</span></div>
-    </div>
-    <p><strong>Date :</strong> ${new Date(rec.paidAt || Date.now()).toLocaleDateString('fr-FR')}</p>
-    <p><strong>Élève :</strong> ${rec.student?.lastName || ''} ${rec.student?.firstName || ''} &nbsp;|&nbsp; <strong>Matricule :</strong> ${rec.student?.matricule || ''}</p>
-    <p><strong>Classe :</strong> ${rec.student?.class?.name || ''} &nbsp;|&nbsp; <strong>Mode de paiement :</strong> ${rec.paymentMethod}</p>
-    <table>
-      <thead>
-        <tr><th>Désignation / Tranche</th><th class="right">Montant</th></tr>
-      </thead>
-      <tbody>
-        <tr><td>${rec.paymentType}</td><td class="right"><strong>${Number(rec.amount).toLocaleString()} FCFA</strong></td></tr>
-        ${rec.discountAmount > 0 ? `<tr><td>Réduction accordée (${rec.discountReason})</td><td class="right">- ${Number(rec.discountAmount).toLocaleString()} FCFA</td></tr>` : ''}
-        ${rec.totalDue !== undefined ? `<tr><td>Total Net à Payer (après réduction)</td><td class="right">${Number(rec.totalDue).toLocaleString()} FCFA</td></tr>` : ''}
-        ${rec.totalPaidAfter !== undefined ? `<tr><td>Total Cumulé Payé</td><td class="right">${Number(rec.totalPaidAfter).toLocaleString()} FCFA</td></tr>` : ''}
-        ${rec.remainingAfter !== undefined ? `<tr><td><strong>Reste à Payer</strong></td><td class="right"><strong>${Number(rec.remainingAfter).toLocaleString()} FCFA</strong></td></tr>` : ''}
-      </tbody>
-    </table>
-    <div class="footer">
-      <div>Signature du Parent / Élève</div>
-      <div><strong>La Comptabilité / Direction CSB PHILADELPHIA</strong></div>
-    </div>
+  <div class="page-a4">
+    ${buildSingleCouponHtml(rec, 'COUPON 1/2 — SOUCHE ÉCOLE / COMPTABILITÉ')}
+    <div class="cut-line"><span class="cut-label">✂ DÉCOUPER ICI (FORMAT A4 — 2 COUPONS) ✂</span></div>
+    ${buildSingleCouponHtml(rec, 'COUPON 2/2 — COUPON PARENT / ÉLÈVE')}
   </div>
 </body>
 </html>`;
@@ -946,7 +1012,7 @@ export function App() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `Recu_${rec.receiptNumber}_${rec.student?.lastName || 'Eleve'}.html`;
+    a.download = `Recu_2Coupons_${rec.receiptNumber}_${rec.student?.lastName || 'Eleve'}.html`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -1392,6 +1458,74 @@ export function App() {
     );
   };
 
+  const renderSingleCouponPreview = (rec: any, couponLabel: string) => (
+    <div className="bg-white p-4 border-2 border-black text-black font-sans text-xs space-y-2.5">
+      <div className="flex justify-between items-start border-b-2 border-black pb-2">
+        <div>
+          <p className="text-[9.5px] font-bold uppercase">RÉPUBLIQUE DU BÉNIN</p>
+          <p className="font-extrabold text-sm uppercase">COMPLEXE SCOLAIRE BILINGUE PHILADELPHIA</p>
+          <p className="text-[10px]">Golo-Lohoussa (Abomey-Calavi) — 09 BP : 238 Cotonou • Tél : 01 97 95 75 63 / 01 61 31 99 68</p>
+        </div>
+        <div className="text-right">
+          <span className="border border-black px-2 py-0.5 font-mono font-extrabold bg-slate-100 inline-block">
+            REÇU N° {rec.receiptNumber}
+          </span>
+          <span className="text-[9.5px] font-extrabold text-[#0f294a] block mt-0.5">{couponLabel}</span>
+          <span className="text-[9.5px] text-slate-600 block">
+            Année : {selectedYear} • Date : {new Date(rec.paidAt || Date.now()).toLocaleDateString('fr-FR')}
+          </span>
+        </div>
+      </div>
+
+      <div className="flex flex-wrap justify-between gap-2 text-[11px]">
+        <span>Élève : <strong className="uppercase">{rec.student?.lastName} {rec.student?.firstName}</strong></span>
+        <span>Matricule : <strong>{rec.student?.matricule}</strong></span>
+        <span>Classe : <strong>{rec.student?.class?.name}</strong></span>
+        <span>Mode : <strong>{rec.paymentMethod}</strong></span>
+      </div>
+
+      <table className="w-full border-collapse border border-black text-[11px]">
+        <thead>
+          <tr className="bg-slate-100">
+            <th className="border border-black px-2 py-1 text-left">Libellé / Tranche</th>
+            <th className="border border-black px-2 py-1 text-right">Montant</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td className="border border-black px-2 py-1 font-bold">{rec.paymentType}</td>
+            <td className="border border-black px-2 py-1 text-right font-extrabold text-xs">
+              {Number(rec.amount).toLocaleString()} FCFA
+            </td>
+          </tr>
+          {rec.discountAmount > 0 && (
+            <tr className="bg-amber-50">
+              <td className="border border-black px-2 py-1 font-semibold text-amber-900">
+                Réduction ({rec.discountReason})
+              </td>
+              <td className="border border-black px-2 py-1 text-right font-bold text-amber-900">
+                - {Number(rec.discountAmount).toLocaleString()} FCFA
+              </td>
+            </tr>
+          )}
+          {rec.remainingAfter !== undefined && (
+            <tr>
+              <td className="border border-black px-2 py-1">Reste à payer sur l&apos;année</td>
+              <td className="border border-black px-2 py-1 text-right font-bold">
+                {Number(rec.remainingAfter).toLocaleString()} FCFA
+              </td>
+            </tr>
+          )}
+        </tbody>
+      </table>
+
+      <div className="flex justify-between pt-2 text-[10.5px]">
+        <span>Signature Parent / Élève</span>
+        <strong>La Comptabilité / Direction CSB PHILADELPHIA</strong>
+      </div>
+    </div>
+  );
+
   if (!user) {
     if (portalMode === 'parent' && parentBulletin) {
       return (
@@ -1533,7 +1667,8 @@ export function App() {
     );
   }
 
-  const subjects = sortSubjectsOfficial(currentClass?.subjects || []);
+  // Filtrage des disciplines (supprime Anglais et Espagnol de la 2nde à Tle)
+  const subjects = filterSubjectsForClass(currentClass?.subjects || [], currentClass?.name);
   const classStudents = currentClass?.students || [];
 
   const perStudentSummaries = classStudents.map((st) => {
@@ -1597,7 +1732,6 @@ export function App() {
   const effectiveClasses: SchoolClass[] =
     accountingData?.classes && accountingData.classes.length > 0 ? accountingData.classes : classes;
 
-  // Intégration des réductions (Famille nombreuse, inscription anticipée...) dans le calcul comptable
   const allAccountingStudents = effectiveClasses.flatMap((cls) =>
     cls.students.map((st) => {
       const grossDue = (cls.inscriptionFee || 0) + (cls.tuitionFee || 0);
@@ -1695,6 +1829,7 @@ export function App() {
   });
 
   const selectedDiscStudentObj = allAccountingStudents.find((s) => s.id === discStudentId);
+  const pendingPayStudentObj = allAccountingStudents.find((s) => s.id === payStudentId);
 
   return (
     <div className="min-h-screen bg-slate-100 flex flex-col md:flex-row">
@@ -2151,91 +2286,105 @@ export function App() {
           </div>
         )}
 
-        {/* ONGLET 4 : frmInscription (SCOLARITÉ + ESPACE RÉDUCTIONS FAMILLE NOMBREUSE / INSCRIPTION ANTICIPÉE) */}
+        {/* ONGLET 4 : frmInscription (SCOLARITÉ + CONFIRMATION OUI/NON + REÇU 2 COUPONS A4 + RÉDUCTIONS) */}
         {activeTab === 'frmInscription' && (
           <div className="space-y-6">
+            {/* BOÎTE DE CONFIRMATION OUI / NON AVANT ENCAISSEMENT */}
+            {showPaymentConfirm && pendingPayStudentObj && (
+              <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4 print:hidden">
+                <div className="bg-white max-w-md w-full rounded-2xl shadow-2xl border-2 border-[#0f294a] overflow-hidden">
+                  <div className="bg-[#0f294a] text-white p-4">
+                    <h4 className="font-extrabold text-sm uppercase">Confirmation d&apos;encaissement</h4>
+                    <p className="text-xs text-amber-300 mt-0.5">
+                      Veuillez vérifier attentivement les informations avant de valider :
+                    </p>
+                  </div>
+                  <div className="p-5 space-y-2.5 text-sm">
+                    <div className="flex justify-between border-b pb-1.5">
+                      <span className="text-slate-500">Élève :</span>
+                      <strong className="text-[#0f294a] uppercase">
+                        {pendingPayStudentObj.lastName} {pendingPayStudentObj.firstName}
+                      </strong>
+                    </div>
+                    <div className="flex justify-between border-b pb-1.5">
+                      <span className="text-slate-500">Matricule / Classe :</span>
+                      <strong>
+                        {pendingPayStudentObj.matricule} ({pendingPayStudentObj.className})
+                      </strong>
+                    </div>
+                    <div className="flex justify-between border-b pb-1.5">
+                      <span className="text-slate-500">Libellé :</span>
+                      <strong className="text-amber-800">{payType}</strong>
+                    </div>
+                    <div className="flex justify-between border-b pb-1.5">
+                      <span className="text-slate-500">Mode de paiement :</span>
+                      <strong>{payMethod}</strong>
+                    </div>
+                    <div className="flex justify-between bg-emerald-50 p-2.5 rounded-lg border border-emerald-200">
+                      <span className="font-bold text-emerald-900">Montant à encaisser :</span>
+                      <strong className="text-base font-extrabold text-emerald-700">
+                        {Number(payAmount).toLocaleString()} FCFA
+                      </strong>
+                    </div>
+                    <p className="text-xs text-center font-semibold text-slate-700 pt-2">
+                      Ces informations sont-elles vraiment correctes ?
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-2 gap-3 p-4 bg-slate-50 border-t">
+                    <button
+                      type="button"
+                      onClick={() => setShowPaymentConfirm(false)}
+                      className="w-full py-2.5 px-4 rounded-lg border border-red-300 bg-white hover:bg-red-50 text-red-700 font-extrabold text-xs uppercase cursor-pointer"
+                    >
+                      Non, corriger
+                    </button>
+                    <button
+                      type="button"
+                      onClick={executeConfirmedPayment}
+                      className="w-full py-2.5 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs uppercase cursor-pointer"
+                    >
+                      Oui, valider &amp; générer reçu
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* REÇU SUR 2 COUPONS (FORMAT A4) */}
             {printedReceipt && (
-              <div className="bg-white max-w-xl mx-auto p-6 border-2 border-black text-xs space-y-3 shadow-lg">
-                <div className="flex justify-between items-start border-b-2 border-black pb-2.5">
-                  <div>
-                    <p className="text-[10px] font-bold uppercase">RÉPUBLIQUE DU BÉNIN</p>
-                    <p className="font-extrabold text-sm uppercase">CSB PHILADELPHIA</p>
-                    <p className="text-[10px]">Golo-Lohoussa (Abomey-Calavi) • Tél: 01 97 95 75 63</p>
-                    <p className="text-[11px] font-bold mt-1">REÇU DE PAIEMENT — Année {selectedYear}</p>
-                  </div>
-                  <div className="text-right">
-                    <span className="border border-black px-2 py-1 font-mono font-extrabold bg-slate-100 block">
-                      {printedReceipt.receiptNumber}
-                    </span>
-                    <span className="text-[10px] text-slate-600 mt-1 block">
-                      Date : {new Date(printedReceipt.paidAt || Date.now()).toLocaleDateString('fr-FR')}
-                    </span>
-                  </div>
+              <div className="bg-slate-50 max-w-3xl mx-auto p-5 border-2 border-slate-400 rounded-xl shadow-lg space-y-3">
+                <div className="flex items-center justify-between text-xs font-bold text-[#0f294a] print:hidden">
+                  <span>Aperçu A4 — Reçu sur 2 coupons (Souche École + Coupon Parent/Élève)</span>
+                  <button
+                    onClick={() => setPrintedReceipt(null)}
+                    className="border bg-white px-2.5 py-1 rounded font-semibold cursor-pointer"
+                  >
+                    Fermer
+                  </button>
                 </div>
 
-                <div className="space-y-1">
-                  <p>Élève : <strong className="uppercase">{printedReceipt.student?.lastName} {printedReceipt.student?.firstName}</strong> ({printedReceipt.student?.matricule})</p>
-                  <p>Classe : <strong>{printedReceipt.student?.class?.name}</strong> &nbsp;•&nbsp; Mode : <strong>{printedReceipt.paymentMethod}</strong></p>
+                {renderSingleCouponPreview(printedReceipt, 'COUPON 1/2 — SOUCHE ÉCOLE / COMPTABILITÉ')}
+
+                <div className="border-t-2 border-dashed border-slate-500 my-2 text-center">
+                  <span className="bg-slate-50 px-2 text-[10px] font-bold text-slate-600 relative -top-2.5">
+                    ✂ DÉCOUPER ICI (FORMAT A4 — 2 COUPONS) ✂
+                  </span>
                 </div>
 
-                <table className="w-full border-collapse border border-black text-xs">
-                  <thead>
-                    <tr className="bg-slate-100">
-                      <th className="border border-black p-1.5 text-left">Libellé / Tranche</th>
-                      <th className="border border-black p-1.5 text-right">Montant</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr>
-                      <td className="border border-black p-1.5 font-semibold">{printedReceipt.paymentType}</td>
-                      <td className="border border-black p-1.5 text-right font-extrabold text-sm">
-                        {Number(printedReceipt.amount).toLocaleString()} FCFA
-                      </td>
-                    </tr>
-                    {printedReceipt.discountAmount > 0 && (
-                      <tr className="bg-amber-50">
-                        <td className="border border-black p-1.5 font-semibold text-amber-900">
-                          Réduction ({printedReceipt.discountReason})
-                        </td>
-                        <td className="border border-black p-1.5 text-right font-bold text-amber-900">
-                          - {Number(printedReceipt.discountAmount).toLocaleString()} FCFA
-                        </td>
-                      </tr>
-                    )}
-                    {printedReceipt.remainingAfter !== undefined && (
-                      <tr>
-                        <td className="border border-black p-1.5">Reste à payer sur l&apos;année</td>
-                        <td className="border border-black p-1.5 text-right font-bold">
-                          {Number(printedReceipt.remainingAfter).toLocaleString()} FCFA
-                        </td>
-                      </tr>
-                    )}
-                  </tbody>
-                </table>
+                {renderSingleCouponPreview(printedReceipt, 'COUPON 2/2 — COUPON PARENT / ÉLÈVE')}
 
-                <div className="flex justify-between pt-4 text-[11px]">
-                  <span>Signature Parent / Élève</span>
-                  <strong>La Comptabilité / Direction</strong>
-                </div>
-
-                <div className="flex flex-wrap justify-end gap-2 pt-3 border-t print:hidden">
+                <div className="flex flex-wrap justify-end gap-2 pt-2 border-t print:hidden">
                   <button
                     onClick={() => handleDownloadReceiptFile(printedReceipt)}
-                    className="inline-flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 rounded font-bold cursor-pointer"
+                    className="inline-flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 rounded text-xs font-bold cursor-pointer"
                   >
-                    <Download className="w-3.5 h-3.5" /> Télécharger le reçu
+                    <Download className="w-3.5 h-3.5" /> Télécharger le reçu (2 coupons A4)
                   </button>
                   <button
                     onClick={() => window.print()}
-                    className="inline-flex items-center gap-1.5 bg-[#0f294a] hover:bg-[#183d6d] text-white px-3 py-1.5 rounded font-bold cursor-pointer"
+                    className="inline-flex items-center gap-1.5 bg-[#0f294a] hover:bg-[#183d6d] text-white px-3 py-1.5 rounded text-xs font-bold cursor-pointer"
                   >
-                    <Printer className="w-3.5 h-3.5 text-amber-400" /> Imprimer / PDF
-                  </button>
-                  <button
-                    onClick={() => setPrintedReceipt(null)}
-                    className="border px-3 py-1.5 rounded font-semibold cursor-pointer"
-                  >
-                    Fermer
+                    <Printer className="w-3.5 h-3.5 text-amber-400" /> Imprimer A4 / PDF
                   </button>
                 </div>
               </div>
@@ -2247,7 +2396,7 @@ export function App() {
                 <h3 className="font-bold text-lg text-[#0f294a] mb-3 flex items-center gap-2">
                   <Wallet className="w-5 h-5 text-emerald-600" /> frmInscription — Encaisser un versement ({selectedYear})
                 </h3>
-                <form onSubmit={handleRecordPayment} className="space-y-3 text-sm">
+                <form onSubmit={handleRequestPaymentConfirm} className="space-y-3 text-sm">
                   <div>
                     <label className="block font-semibold mb-1">Élève inscrit ({allAccountingStudents.length}) *</label>
                     <select required value={payStudentId} onChange={(e) => setPayStudentId(e.target.value)} className="w-full border rounded-lg px-3 py-2 font-semibold text-[#0f294a]">
@@ -2281,6 +2430,8 @@ export function App() {
                       <option value="SCOLARITE - 1ERE TRANCHE">Scolarité — 1ère Tranche</option>
                       <option value="SCOLARITE - 2EME TRANCHE">Scolarité — 2ème Tranche</option>
                       <option value="SCOLARITE - 3EME TRANCHE">Scolarité — 3ème Tranche</option>
+                      <option value="FRAIS D'EXAMEN">Frais d&apos;Examen</option>
+                      <option value="FRAIS DE TD">Frais de TD</option>
                       <option value="SOLDE COMPLET">Solde Complet</option>
                     </select>
                   </div>
@@ -2512,7 +2663,7 @@ export function App() {
                                       remainingAfter: st.remaining,
                                     })
                                   }
-                                  title="Afficher / Télécharger le dernier reçu"
+                                  title="Afficher / Télécharger le dernier reçu (2 coupons A4)"
                                   className="px-2 py-0.5 rounded bg-slate-200 hover:bg-slate-300 text-[#0f294a] font-bold cursor-pointer"
                                 >
                                   Reçu
@@ -2621,7 +2772,7 @@ export function App() {
           </div>
         )}
 
-        {/* ONGLET 6 : STATISTIQUES & EFFECTIFS (AVEC RÉDUCTIONS FAMILLE NOMBREUSE & ANTICIPÉE) */}
+        {/* ONGLET 6 : STATISTIQUES & EFFECTIFS */}
         {activeTab === 'stats' && (
           <div className="space-y-6">
             <div className="flex justify-between items-center">
