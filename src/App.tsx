@@ -176,8 +176,8 @@ interface ParentBulletinData {
   totalMoyCoef: number;
   moyenneTrimestrielle: number;
   rangGeneral?: string;
-  forteMoyenne?: number;
-  faibleMoyenne?: number;
+  forteMoy?: number;
+  faibleMoy?: number;
   moyT1?: number;
   moyT2?: number;
   moyAnnuelle?: number;
@@ -193,11 +193,32 @@ interface TeacherAccessControl {
 
 const ACADEMIC_YEARS = ['2026-2027', '2027-2028', '2028-2029', '2029-2030'];
 
+// Détecte strictement les classes de la 2nde à la Terminale (aucun coefficient automatique)
+const isSecondCycle2ndeToTle = (className?: string): boolean => {
+  if (!className) return false;
+  const normalized = className
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+    .toLowerCase();
+  return /^(2nde|2de|seconde|1ere|1re|premiere|tle|t[a-z0-9]*|terminale)/i.test(normalized);
+};
+
+// Nettoie tout libellé "LV1 / LV2" pour laisser Anglais et Espagnol à leur place
+const cleanSubjectDisplayName = (name: string, code?: string): string => {
+  const c = (code || '').toUpperCase();
+  if (c === 'LV1_ANG' || /^lv1/i.test(name.trim())) return 'Anglais';
+  if (c === 'LV2_ESP' || /^lv2/i.test(name.trim())) return 'Espagnol';
+  return name.replace(/\s*\(LV[12]\)/gi, '').trim();
+};
+
 const OFFICIAL_SUBJECT_ORDER = [
   'LECT_ORT',
   'COM_FR',
   'HIST_GEO',
+  'ANG',
   'LV1_ANG',
+  'ESP',
   'LV2_ESP',
   'MATH',
   'SVT',
@@ -221,11 +242,24 @@ const sortSubjectsOfficial = <T extends { code?: string; name: string }>(list: T
   });
 };
 
-const filterSubjectsForClass = <T extends { code?: string; name: string }>(
-  list: T[],
-  _className?: string
-): T[] => {
-  return sortSubjectsOfficial(list);
+const prepareClassSubjects = <T extends { code?: string; name: string }>(list: T[]): T[] => {
+  const cleaned = list.map((item) => ({
+    ...item,
+    name: cleanSubjectDisplayName(item.name, item.code),
+  }));
+  return sortSubjectsOfficial(cleaned);
+};
+
+const isOptionalOrLanguageSubject = (subj: { code?: string; name: string }): boolean => {
+  const c = (subj.code || '').toUpperCase();
+  const n = subj.name
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+  return (
+    ['ANG', 'LV1_ANG', 'ESP', 'LV2_ESP', 'ALL', 'INFO', 'ECO'].includes(c) ||
+    /(anglais|espagnol|allemand|informatique|economie|option)/i.test(n)
+  );
 };
 
 const formatClassShortCode = (className: string): string => {
@@ -493,7 +527,7 @@ export function App() {
       const res = await api.get(`/academic/classes?year=${encodeURIComponent(yr)}`);
       const sortedClasses: SchoolClass[] = res.data.map((c: SchoolClass) => ({
         ...c,
-        subjects: filterSubjectsForClass(c.subjects || [], c.name),
+        subjects: prepareClassSubjects(c.subjects || []),
       }));
       setClasses(sortedClasses);
 
@@ -562,6 +596,7 @@ export function App() {
 
   const currentClass = classes.find((c) => c.id === selectedClassId);
   const currentStudent = currentClass?.students.find((s) => s.id === selectedStudentId);
+  const is2ndeToTle = isSecondCycle2ndeToTle(currentClass?.name);
 
   useEffect(() => {
     if (!editingStudentId && currentClass) {
@@ -575,7 +610,9 @@ export function App() {
     trim: 'T1' | 'T2' | 'T3'
   ) => {
     if (!cls || !studId) return;
-    const classSubjects = filterSubjectsForClass(cls.subjects || [], cls.name);
+    const classSubjects = prepareClassSubjects(cls.subjects || []);
+    const noAutoCoef = isSecondCycle2ndeToTle(cls.name);
+
     try {
       const perStudentResults = await Promise.all(
         cls.students.map(async (st) => {
@@ -583,7 +620,8 @@ export function App() {
           const sMap: Record<string, GradeRecord> = {};
           classSubjects.forEach((subj) => {
             const found = r.data.find((g: any) => g.subjectId === subj.id);
-            const prevRow = classAllGrades[st.id]?.[subj.id] || (st.id === studId ? gradesMap[subj.id] : undefined);
+            const fallbackCoef = noAutoCoef ? 0 : Number(subj.coefficient ?? 0);
+
             sMap[subj.id] = found
               ? {
                   id: found.id,
@@ -592,7 +630,7 @@ export function App() {
                   coefficient:
                     found.coefficient !== null && found.coefficient !== undefined
                       ? Number(found.coefficient)
-                      : Number(prevRow?.coefficient ?? subj.coefficient ?? 0),
+                      : fallbackCoef,
                   interrogation: Number(found.interrogation ?? 0),
                   devoir1: Number(found.devoir1 ?? 0),
                   devoir2: Number(found.devoir2 ?? 0),
@@ -602,7 +640,7 @@ export function App() {
               : {
                   studentId: st.id,
                   subjectId: subj.id,
-                  coefficient: Number(prevRow?.coefficient ?? subj.coefficient ?? 0),
+                  coefficient: fallbackCoef,
                   interrogation: 0,
                   devoir1: 0,
                   devoir2: 0,
@@ -738,7 +776,7 @@ export function App() {
     setParentLoading(true);
     try {
       const res = await api.get(`/report-cards/public/${encodeURIComponent(mat.trim())}?trimester=${trim}`);
-      const filteredRows = filterSubjectsForClass(res.data.rows || [], res.data.student?.className);
+      const filteredRows = prepareClassSubjects(res.data.rows || []);
       const tCoef = filteredRows.reduce((acc: number, r: any) => acc + (Number(r.coefficient) || 0), 0);
       const tMoyCoef = Number(
         filteredRows.reduce((acc: number, r: any) => acc + (Number(r.moyCoef) || 0), 0).toFixed(2)
@@ -1167,14 +1205,21 @@ ${rec.discountAmount > 0 ? `Réduction (${rec.discountReason}) : -${Number(rec.d
     });
   };
 
-  const saveGradeRow = async (subjectId: string, lockAfterSave: boolean) => {
+  const saveGradeRow = async (subjectId: string, lockAfterSave: boolean, overrideCoef?: number) => {
     if (!selectedStudentId) return;
     setError('');
     setSuccessMsg('');
-    const row = gradesMap[subjectId];
-    if (!row) return;
+    const row = gradesMap[subjectId] || {
+      subjectId,
+      coefficient: 0,
+      interrogation: 0,
+      devoir1: 0,
+      devoir2: 0,
+      appreciation: '',
+      status: 'DRAFT',
+    };
 
-    const coefToSave = Number(row.coefficient) || 0;
+    const coefToSave = overrideCoef !== undefined ? Number(overrideCoef) || 0 : Number(row.coefficient) || 0;
     const moyDev = (row.devoir1 + row.devoir2) / 2;
     const moyTrim = Number(((row.interrogation + 2 * moyDev) / 3).toFixed(2));
     const finalAppreciation = row.appreciation.trim() || getAutoSubjectAppreciation(moyTrim);
@@ -1196,7 +1241,7 @@ ${rec.discountAmount > 0 ? `Réduction (${rec.discountReason}) : -${Number(rec.d
       setGradesMap((prev) => ({
         ...prev,
         [subjectId]: {
-          ...prev[subjectId],
+          ...row,
           coefficient: coefToSave,
           appreciation: finalAppreciation,
           status: nextStatus,
@@ -1208,7 +1253,7 @@ ${rec.discountAmount > 0 ? `Réduction (${rec.discountReason}) : -${Number(rec.d
         [selectedStudentId]: {
           ...(prev[selectedStudentId] || {}),
           [subjectId]: {
-            ...(prev[selectedStudentId]?.[subjectId] || row),
+            ...row,
             coefficient: coefToSave,
             appreciation: finalAppreciation,
             status: nextStatus,
@@ -1219,7 +1264,7 @@ ${rec.discountAmount > 0 ? `Réduction (${rec.discountReason}) : -${Number(rec.d
       setSuccessMsg(
         lockAfterSave
           ? `Note et coefficient (${coefToSave}) enregistrés et VERROUILLÉS !`
-          : `Brouillon enregistré (Coef : ${coefToSave}).`
+          : `Coefficient (${coefToSave}) enregistré !`
       );
       await loadClasses(selectedYear);
       await loadClassAndStudentGrades(currentClass, selectedStudentId, trimester);
@@ -1549,7 +1594,7 @@ ${rec.discountAmount > 0 ? `Réduction (${rec.discountReason}) : -${Number(rec.d
   if (!user) {
     if (portalMode === 'parent' && parentBulletin) {
       const pRows = parentBulletin.rows.map((r) => ({
-        name: r.name,
+        name: cleanSubjectDisplayName(r.name, r.code),
         coefficient: Number(r.coefficient) || 0,
         interrogation: Number(r.interrogation) || 0,
         devoir1: Number(r.devoir1) || 0,
@@ -1762,7 +1807,8 @@ ${rec.discountAmount > 0 ? `Réduction (${rec.discountReason}) : -${Number(rec.d
     );
   }
 
-  const subjects = filterSubjectsForClass(currentClass?.subjects || [], currentClass?.name);
+  const subjects = prepareClassSubjects(currentClass?.subjects || []);
+  const optionalLanguageSubjects = subjects.filter(isOptionalOrLanguageSubject);
   const classStudents = currentClass?.students || [];
 
   const perStudentSummaries = classStudents.map((st) => {
@@ -2359,15 +2405,16 @@ ${rec.discountAmount > 0 ? `Réduction (${rec.discountReason}) : -${Number(rec.d
 
         {/* ONGLET 2 : SAISIE DES NOTES & COEFFICIENTS */}
         {activeTab === 'grades' && (
-          <div className="bg-white p-4 md:p-6 rounded-xl shadow-sm border border-slate-200">
-            <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+          <div className="bg-white p-4 md:p-6 rounded-xl shadow-sm border border-slate-200 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h3 className="font-bold text-lg text-[#0f294a]">
                   Saisie des Notes &amp; Coefficients — {currentStudent?.lastName} {currentStudent?.firstName}
                 </h3>
                 <p className="text-xs text-slate-500">
-                  Saisissez le coefficient dans la case Coef puis cliquez sur Valider &amp; Verrouiller (LV1 et LV2
-                  inclus de la 2nde à la Tle).
+                  {is2ndeToTle
+                    ? 'Classe de 2nde à Tle : aucun coefficient automatique. Saisissez librement chaque coefficient puis validez.'
+                    : 'Saisissez le coefficient dans la case Coef puis cliquez sur Valider & Verrouiller.'}
                 </p>
               </div>
               {isDirection && currentClass && (
@@ -2379,6 +2426,75 @@ ${rec.discountAmount > 0 ? `Réduction (${rec.discountReason}) : -${Number(rec.d
                 </button>
               )}
             </div>
+
+            {/* ENCART COCHABLE POUR LES LANGUES / OPTIONS MAÎTRISÉES PAR L'ÉLÈVE */}
+            {optionalLanguageSubjects.length > 0 && currentStudent && (
+              <div className="bg-amber-50/70 border border-amber-300 rounded-xl p-3.5">
+                <p className="text-xs font-extrabold text-[#0f294a] uppercase mb-1">
+                  Langues &amp; Options maîtrisées par {currentStudent.lastName} {currentStudent.firstName}
+                </p>
+                <p className="text-[11px] text-slate-600 mb-2.5">
+                  Cochez les langues ou options choisies / maîtrisées par l&apos;élève et attribuez directement leur
+                  coefficient :
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                  {optionalLanguageSubjects.map((optSubj) => {
+                    const row = gradesMap[optSubj.id] || {
+                      coefficient: 0,
+                      interrogation: 0,
+                      devoir1: 0,
+                      devoir2: 0,
+                      appreciation: '',
+                      status: 'DRAFT',
+                    };
+                    const isChecked = Number(row.coefficient) > 0;
+                    return (
+                      <div
+                        key={optSubj.id}
+                        className={`flex items-center justify-between gap-2 px-3 py-2 rounded-lg border text-xs ${
+                          isChecked
+                            ? 'bg-white border-amber-500 shadow-xs'
+                            : 'bg-white/60 border-slate-200 text-slate-500'
+                        }`}
+                      >
+                        <label className="inline-flex items-center gap-2 font-bold text-[#0f294a] cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={(e) => {
+                              const nextCoef = e.target.checked ? (row.coefficient > 0 ? row.coefficient : 2) : 0;
+                              updateLocalGrade(optSubj.id, 'coefficient', String(nextCoef));
+                              saveGradeRow(optSubj.id, false, nextCoef);
+                            }}
+                          />
+                          <span>{optSubj.name}</span>
+                        </label>
+                        <div className="flex items-center gap-1">
+                          <span className="text-[10px] font-semibold text-slate-500">Coef :</span>
+                          <input
+                            type="number"
+                            step="0.5"
+                            min="0"
+                            placeholder="0"
+                            value={row.coefficient === 0 ? '' : row.coefficient}
+                            onChange={(e) => updateLocalGrade(optSubj.id, 'coefficient', e.target.value)}
+                            className="w-14 border border-amber-400 rounded px-1.5 py-0.5 text-center font-extrabold text-[#0f294a]"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => saveGradeRow(optSubj.id, false)}
+                            title="Enregistrer le coefficient"
+                            className="p-1 bg-[#0f294a] hover:bg-[#183d6d] text-white rounded cursor-pointer"
+                          >
+                            <Save className="w-3 h-3" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             {subjects.length === 0 ? (
               <div className="bg-amber-50 border border-amber-200 p-4 rounded-lg text-sm text-amber-900">
