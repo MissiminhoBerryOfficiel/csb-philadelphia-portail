@@ -228,6 +228,16 @@ const filterSubjectsForClass = <T extends { code?: string; name: string }>(
   return sortSubjectsOfficial(list);
 };
 
+const isPremiereOrTerminaleClass = (className?: string): boolean => {
+  if (!className) return false;
+  const clean = className
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+    .toLowerCase();
+  return /^(1|1ere|premiere|t|tle|terminale)/.test(clean);
+};
+
 const formatClassShortCode = (className: string): string => {
   const clean = className
     .normalize('NFD')
@@ -423,6 +433,8 @@ export function App() {
   const [assigningTeacher, setAssigningTeacher] = useState<User | null>(null);
   const [selectedSubjectIds, setSelectedSubjectIds] = useState<string[]>([]);
 
+  // Coefficients manuels par élève et par matière : [studentId][subjectId] = coef
+  const [studentCoefsMap, setStudentCoefsMap] = useState<Record<string, Record<string, number>>>({});
   const [gradesMap, setGradesMap] = useState<Record<string, GradeRecord>>({});
   const [classAllGrades, setClassAllGrades] = useState<Record<string, Record<string, GradeRecord>>>({});
 
@@ -430,6 +442,33 @@ export function App() {
   const isAccountant = user?.role === 'ACCOUNTANT';
   const canAccessAccounting = isDirection || isAccountant;
   const canInscribe = isDirection || user?.role === 'SECRETARY';
+
+  const loadStudentCoefs = (yr = selectedYear): Record<string, Record<string, number>> => {
+    try {
+      const saved = localStorage.getItem(`csb_student_coefs_${yr}`);
+      return saved ? JSON.parse(saved) : {};
+    } catch {
+      return {};
+    }
+  };
+
+  const persistStudentCoef = (studentId: string, subjectId: string, coefValue: number, yr = selectedYear) => {
+    setStudentCoefsMap((prev) => {
+      const next = {
+        ...prev,
+        [studentId]: {
+          ...(prev[studentId] || {}),
+          [subjectId]: coefValue,
+        },
+      };
+      try {
+        localStorage.setItem(`csb_student_coefs_${yr}`, JSON.stringify(next));
+      } catch {
+        // Ignorer erreurs de stockage
+      }
+      return next;
+    });
+  };
 
   const loadTeacherAccessControl = async () => {
     try {
@@ -457,7 +496,7 @@ export function App() {
         localStorage.removeItem('csb_user');
         setUser(null);
         setError(
-          "Accès suspendu : la date limite de saisie est dépassée ou la plateforme est fermée aux enseignants."
+          'Accès suspendu : la date limite de saisie est dépassée ou la plateforme est fermée aux enseignants.'
         );
         return;
       }
@@ -550,6 +589,7 @@ export function App() {
   };
 
   useEffect(() => {
+    setStudentCoefsMap(loadStudentCoefs(selectedYear));
     if (user) {
       loadClasses(selectedYear);
       loadAccounting(selectedYear);
@@ -576,23 +616,32 @@ export function App() {
   ) => {
     if (!cls || !studId) return;
     const classSubjects = filterSubjectsForClass(cls.subjects || [], cls.name);
+    const savedCoefsForYear = loadStudentCoefs(selectedYear);
+
     try {
       const perStudentResults = await Promise.all(
         cls.students.map(async (st) => {
           const r = await api.get(`/academic/grades/${st.id}/${trim}`);
           const sMap: Record<string, GradeRecord> = {};
+          const stManualCoefs = savedCoefsForYear[st.id] || studentCoefsMap[st.id] || {};
+
           classSubjects.forEach((subj) => {
             const found = r.data.find((g: any) => g.subjectId === subj.id);
-            const prevRow = classAllGrades[st.id]?.[subj.id] || (st.id === studId ? gradesMap[subj.id] : undefined);
+            const hasManualCoef =
+              stManualCoefs[subj.id] !== undefined && stManualCoefs[subj.id] !== null;
+
+            const resolvedCoef = hasManualCoef
+              ? Number(stManualCoefs[subj.id]) || 0
+              : found && found.coefficient !== null && found.coefficient !== undefined
+              ? Number(found.coefficient)
+              : 0;
+
             sMap[subj.id] = found
               ? {
                   id: found.id,
                   studentId: st.id,
                   subjectId: subj.id,
-                  coefficient:
-                    found.coefficient !== null && found.coefficient !== undefined
-                      ? Number(found.coefficient)
-                      : Number(prevRow?.coefficient ?? subj.coefficient ?? 0),
+                  coefficient: resolvedCoef,
                   interrogation: Number(found.interrogation ?? 0),
                   devoir1: Number(found.devoir1 ?? 0),
                   devoir2: Number(found.devoir2 ?? 0),
@@ -602,7 +651,7 @@ export function App() {
               : {
                   studentId: st.id,
                   subjectId: subj.id,
-                  coefficient: Number(prevRow?.coefficient ?? subj.coefficient ?? 0),
+                  coefficient: resolvedCoef,
                   interrogation: 0,
                   devoir1: 0,
                   devoir2: 0,
@@ -631,7 +680,7 @@ export function App() {
     if (selectedStudentId && currentClass) {
       loadClassAndStudentGrades(currentClass, selectedStudentId, trimester);
     }
-  }, [selectedStudentId, trimester, selectedClassId, classes]);
+  }, [selectedStudentId, trimester, selectedClassId]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -811,19 +860,36 @@ export function App() {
     setSuccessMsg('');
     try {
       await api.post(`/academic/classes/${currentClass.id}/reset-coefs`);
-      setSuccessMsg(`Tous les coefficients de la classe ${currentClass.name} ont été remis à 0 !`);
-      await loadClasses(selectedYear);
-      await loadClassAndStudentGrades(currentClass, selectedStudentId, trimester);
     } catch {
-      setGradesMap((prev) => {
-        const next: Record<string, GradeRecord> = {};
-        Object.keys(prev).forEach((k) => {
-          next[k] = { ...prev[k], coefficient: 0 };
-        });
-        return next;
-      });
-      setSuccessMsg('Coefficients remis à 0.');
+      // Réinitialisation locale aussi
     }
+
+    setStudentCoefsMap((prev) => {
+      const next = { ...prev };
+      currentClass.students.forEach((st) => {
+        const stCoefs: Record<string, number> = {};
+        (currentClass.subjects || []).forEach((subj) => {
+          stCoefs[subj.id] = 0;
+        });
+        next[st.id] = stCoefs;
+      });
+      try {
+        localStorage.setItem(`csb_student_coefs_${selectedYear}`, JSON.stringify(next));
+      } catch {
+        // Ignorer
+      }
+      return next;
+    });
+
+    setGradesMap((prev) => {
+      const next: Record<string, GradeRecord> = {};
+      Object.keys(prev).forEach((k) => {
+        next[k] = { ...prev[k], coefficient: 0 };
+      });
+      return next;
+    });
+
+    setSuccessMsg(`Tous les coefficients de la classe ${currentClass.name} ont été remis à 0 !`);
   };
 
   const handleInscribeOrUpdateStudent = async (e: React.FormEvent) => {
@@ -1150,6 +1216,10 @@ ${rec.discountAmount > 0 ? `Réduction (${rec.discountReason}) : -${Number(rec.d
             : Math.max(0, parseFloat(value) || 0)
           : Math.min(20, Math.max(0, parseFloat(value) || 0));
 
+      if (field === 'coefficient' && selectedStudentId) {
+        persistStudentCoef(selectedStudentId, subjectId, Number(nextVal) || 0, selectedYear);
+      }
+
       const updated: GradeRecord = {
         ...currentRow,
         [field]: nextVal,
@@ -1174,7 +1244,13 @@ ${rec.discountAmount > 0 ? `Réduction (${rec.discountReason}) : -${Number(rec.d
     const row = gradesMap[subjectId];
     if (!row) return;
 
-    const coefToSave = Number(row.coefficient) || 0;
+    const coefToSave =
+      studentCoefsMap[selectedStudentId]?.[subjectId] !== undefined
+        ? Number(studentCoefsMap[selectedStudentId][subjectId]) || 0
+        : Number(row.coefficient) || 0;
+
+    persistStudentCoef(selectedStudentId, subjectId, coefToSave, selectedYear);
+
     const moyDev = (row.devoir1 + row.devoir2) / 2;
     const moyTrim = Number(((row.interrogation + 2 * moyDev) / 3).toFixed(2));
     const finalAppreciation = row.appreciation.trim() || getAutoSubjectAppreciation(moyTrim);
@@ -1218,11 +1294,9 @@ ${rec.discountAmount > 0 ? `Réduction (${rec.discountReason}) : -${Number(rec.d
 
       setSuccessMsg(
         lockAfterSave
-          ? `Note et coefficient (${coefToSave}) enregistrés et VERROUILLÉS !`
+          ? `Note et coefficient (${coefToSave}) enregistrés et VERROUILLÉS pour cet élève !`
           : `Brouillon enregistré (Coef : ${coefToSave}).`
       );
-      await loadClasses(selectedYear);
-      await loadClassAndStudentGrades(currentClass, selectedStudentId, trimester);
     } catch (err: unknown) {
       if (axios.isAxiosError(err)) setError(err.response?.data?.message || 'Modification interdite.');
     }
@@ -1281,184 +1355,203 @@ ${rec.discountAmount > 0 ? `Réduction (${rec.discountReason}) : -${Number(rec.d
         ? params.chefAppreciation.trim()
         : getAutoPrincipalAppreciation(params.moyTrimestrielle);
 
+    const watermarkTiles = Array.from({ length: 12 }, (_, idx) => idx);
+
     return (
-      <div className="bg-white text-black p-5 md:p-7 max-w-[210mm] mx-auto border border-slate-400 shadow-sm font-sans text-[11px] leading-tight print:shadow-none print:border-0 print:p-2">
-        <div className="flex items-start justify-between gap-3 border-b-2 border-black pb-2.5">
-          <div className="flex items-center gap-3">
-            <img src="/logo-csb.png" alt="Logo CSB" className="w-14 h-14 object-contain shrink-0" />
+      <div className="relative overflow-hidden bg-white text-black p-5 md:p-7 max-w-[210mm] mx-auto border border-slate-400 shadow-sm font-sans text-[11px] leading-tight print:shadow-none print:border-0 print:p-2">
+        {/* Filigrane CSB PHILADELPHIA */}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none select-none absolute inset-0 z-0 grid grid-cols-3 gap-6 place-items-center -rotate-24 opacity-[0.06] overflow-hidden"
+        >
+          {watermarkTiles.map((idx) => (
+            <span
+              key={idx}
+              className="text-lg md:text-xl font-black uppercase tracking-widest text-[#0f294a] whitespace-nowrap"
+            >
+              CSB PHILADELPHIA
+            </span>
+          ))}
+        </div>
+
+        <div className="relative z-10">
+          <div className="flex items-start justify-between gap-3 border-b-2 border-black pb-2.5">
+            <div className="flex items-center gap-3">
+              <img src="/logo-csb.png" alt="Logo CSB" className="w-14 h-14 object-contain shrink-0" />
+              <div>
+                <p className="text-[9.5px] font-bold uppercase tracking-wide">
+                  MINISTÈRE DES ENSEIGNEMENTS SECONDAIRE, TECHNIQUE ET DE LA FORMATION PROFESSIONNELLE
+                </p>
+                <h2 className="text-sm md:text-[15px] font-extrabold uppercase tracking-tight mt-0.5">
+                  COMPLEXE SCOLAIRE BILINGUE PHILADELPHIA
+                </h2>
+                <p className="text-[9.5px] text-slate-700">
+                  Sis à Golo-Lohoussa (Abomey-Calavi) — 09 BP : 238 Cotonou • Tél : 01 97 95 75 63 / 01 61 31 99 68
+                </p>
+              </div>
+            </div>
+            <div className="text-right shrink-0 border border-black px-2.5 py-1.5 bg-slate-50/90">
+              <p className="text-[9px] font-bold uppercase">ANNÉE SCOLAIRE</p>
+              <p className="text-xs font-extrabold">{selectedYear}</p>
+              <p className="text-[9.5px] font-bold mt-0.5">{trimLabel}</p>
+            </div>
+          </div>
+
+          <div className="text-center my-2.5">
+            <span className="inline-block border-2 border-black px-4 py-1 font-extrabold text-xs uppercase tracking-wider bg-slate-100/90">
+              BULLETIN DE NOTES — {trimLabel}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 gap-x-6 gap-y-1 border border-black p-2.5 mb-3 text-[10.5px] bg-slate-50/70">
             <div>
-              <p className="text-[9.5px] font-bold uppercase tracking-wide">
-                MINISTÈRE DES ENSEIGNEMENTS SECONDAIRE, TECHNIQUE ET DE LA FORMATION PROFESSIONNELLE
-              </p>
-              <h2 className="text-sm md:text-[15px] font-extrabold uppercase tracking-tight mt-0.5">
-                COMPLEXE SCOLAIRE BILINGUE PHILADELPHIA
-              </h2>
-              <p className="text-[9.5px] text-slate-700">
-                Sis à Golo-Lohoussa (Abomey-Calavi) — 09 BP : 238 Cotonou • Tél : 01 97 95 75 63 / 01 61 31 99 68
-              </p>
+              <span className="font-bold">Nom et Prénoms :</span>{' '}
+              <strong className="uppercase">{params.studentLastName}</strong> {params.studentFirstName}
+            </div>
+            <div>
+              <span className="font-bold">Matricule :</span>{' '}
+              <strong className="font-mono">{params.studentMatricule}</strong>
+            </div>
+            <div>
+              <span className="font-bold">Classe :</span> <strong>{params.className}</strong>
+            </div>
+            <div>
+              <span className="font-bold">Effectif :</span> <strong>{params.classSize}</strong> •{' '}
+              <span className="font-bold">Redoublant :</span>{' '}
+              <strong>{params.isRepeatingStudent ? 'Oui' : 'Non'}</strong>
             </div>
           </div>
-          <div className="text-right shrink-0 border border-black px-2.5 py-1.5 bg-slate-50">
-            <p className="text-[9px] font-bold uppercase">ANNÉE SCOLAIRE</p>
-            <p className="text-xs font-extrabold">{selectedYear}</p>
-            <p className="text-[9.5px] font-bold mt-0.5">{trimLabel}</p>
-          </div>
-        </div>
 
-        <div className="text-center my-2.5">
-          <span className="inline-block border-2 border-black px-4 py-1 font-extrabold text-xs uppercase tracking-wider bg-slate-100">
-            BULLETIN DE NOTES — {trimLabel}
-          </span>
-        </div>
-
-        <div className="grid grid-cols-2 gap-x-6 gap-y-1 border border-black p-2.5 mb-3 text-[10.5px] bg-slate-50/50">
-          <div>
-            <span className="font-bold">Nom et Prénoms :</span>{' '}
-            <strong className="uppercase">{params.studentLastName}</strong> {params.studentFirstName}
-          </div>
-          <div>
-            <span className="font-bold">Matricule :</span>{' '}
-            <strong className="font-mono">{params.studentMatricule}</strong>
-          </div>
-          <div>
-            <span className="font-bold">Classe :</span> <strong>{params.className}</strong>
-          </div>
-          <div>
-            <span className="font-bold">Effectif :</span> <strong>{params.classSize}</strong> •{' '}
-            <span className="font-bold">Redoublant :</span>{' '}
-            <strong>{params.isRepeatingStudent ? 'Oui' : 'Non'}</strong>
-          </div>
-        </div>
-
-        <table className="w-full border-collapse border border-black text-[10px]">
-          <thead>
-            <tr className="bg-slate-200 text-black uppercase">
-              <th className="border border-black px-1.5 py-1.5 text-left">Matières</th>
-              <th className="border border-black px-1 py-1.5 text-center w-10">Coef</th>
-              <th className="border border-black px-1 py-1.5 text-center w-12">Interro</th>
-              <th className="border border-black px-1 py-1.5 text-center w-11">Dev 1</th>
-              <th className="border border-black px-1 py-1.5 text-center w-11">Dev 2</th>
-              <th className="border border-black px-1 py-1.5 text-center w-12">Moy. Trim</th>
-              <th className="border border-black px-1 py-1.5 text-center w-13">Moy × Coef</th>
-              <th className="border border-black px-1 py-1.5 text-center w-11">Rang</th>
-              <th className="border border-black px-1.5 py-1.5 text-left">Appréciations</th>
-            </tr>
-          </thead>
-          <tbody>
-            {params.rows.map((r, idx) => (
-              <tr key={idx} className={idx % 2 === 1 ? 'bg-slate-50/60' : ''}>
-                <td className="border border-black px-1.5 py-1 font-semibold">{r.name}</td>
-                <td className="border border-black px-1 py-1 text-center font-bold">{r.coefficient}</td>
-                <td className="border border-black px-1 py-1 text-center">{r.interrogation}</td>
-                <td className="border border-black px-1 py-1 text-center">{r.devoir1}</td>
-                <td className="border border-black px-1 py-1 text-center">{r.devoir2}</td>
-                <td className="border border-black px-1 py-1 text-center font-bold">{r.moyTrim.toFixed(2)}</td>
-                <td className="border border-black px-1 py-1 text-center font-bold">{r.moyCoef.toFixed(2)}</td>
-                <td className="border border-black px-1 py-1 text-center font-bold">{r.rang}</td>
-                <td className="border border-black px-1.5 py-1 italic">{r.appreciation}</td>
+          <table className="w-full border-collapse border border-black text-[10px] bg-white/80">
+            <thead>
+              <tr className="bg-slate-200/90 text-black uppercase">
+                <th className="border border-black px-1.5 py-1.5 text-left">Matières</th>
+                <th className="border border-black px-1 py-1.5 text-center w-10">Coef</th>
+                <th className="border border-black px-1 py-1.5 text-center w-14">Moy. Interro</th>
+                <th className="border border-black px-1 py-1.5 text-center w-11">Dev 1</th>
+                <th className="border border-black px-1 py-1.5 text-center w-11">Dev 2</th>
+                <th className="border border-black px-1 py-1.5 text-center w-12">Moy. Trim</th>
+                <th className="border border-black px-1 py-1.5 text-center w-13">Moy × Coef</th>
+                <th className="border border-black px-1 py-1.5 text-center w-11">Rang</th>
+                <th className="border border-black px-1.5 py-1.5 text-left">Appréciations</th>
               </tr>
-            ))}
-            <tr className="bg-slate-200 font-extrabold">
-              <td className="border border-black px-1.5 py-1.5 uppercase">TOTAUX</td>
-              <td className="border border-black px-1 py-1.5 text-center">{params.tCoef}</td>
-              <td colSpan={4} className="border border-black px-1.5 py-1.5 text-right uppercase">
-                Total Moyenne × Coef :
-              </td>
-              <td className="border border-black px-1 py-1.5 text-center">{params.tMoyCoef.toFixed(2)}</td>
-              <td colSpan={2} className="border border-black px-1.5 py-1.5" />
-            </tr>
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {params.rows.map((r, idx) => (
+                <tr key={idx} className={idx % 2 === 1 ? 'bg-slate-50/70' : ''}>
+                  <td className="border border-black px-1.5 py-1 font-semibold">{r.name}</td>
+                  <td className="border border-black px-1 py-1 text-center font-bold">{r.coefficient}</td>
+                  <td className="border border-black px-1 py-1 text-center">{r.interrogation}</td>
+                  <td className="border border-black px-1 py-1 text-center">{r.devoir1}</td>
+                  <td className="border border-black px-1 py-1 text-center">{r.devoir2}</td>
+                  <td className="border border-black px-1 py-1 text-center font-bold">{r.moyTrim.toFixed(2)}</td>
+                  <td className="border border-black px-1 py-1 text-center font-bold">{r.moyCoef.toFixed(2)}</td>
+                  <td className="border border-black px-1 py-1 text-center font-bold">{r.rang}</td>
+                  <td className="border border-black px-1.5 py-1 italic">{r.appreciation}</td>
+                </tr>
+              ))}
+              <tr className="bg-slate-200/90 font-extrabold">
+                <td className="border border-black px-1.5 py-1.5 uppercase">TOTAUX</td>
+                <td className="border border-black px-1 py-1.5 text-center">{params.tCoef}</td>
+                <td colSpan={3} className="border border-black px-1.5 py-1.5 text-right uppercase">
+                  Total Moy. Trim :
+                </td>
+                <td className="border border-black px-1 py-1.5 text-center">{params.tMoyCoef.toFixed(2)}</td>
+                <td colSpan={3} className="border border-black px-1.5 py-1.5" />
+              </tr>
+            </tbody>
+          </table>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mt-3">
-          <div className="border border-black p-2.5 bg-slate-50 space-y-1 text-[10.5px]">
-            <p className="font-extrabold uppercase underline mb-1">Résultats Trimestriels ({trimLabel})</p>
-            <div className="flex justify-between">
-              <span>Moyenne Trimestrielle :</span>
-              <strong className="text-xs">{params.moyTrimestrielle.toFixed(2)} / 20</strong>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mt-3">
+            <div className="border border-black p-2.5 bg-slate-50/80 space-y-1 text-[10.5px]">
+              <p className="font-extrabold uppercase underline mb-1">Résultats Trimestriels ({trimLabel})</p>
+              <div className="flex justify-between">
+                <span>Moyenne Trimestrielle :</span>
+                <strong className="text-xs">{params.moyTrimestrielle.toFixed(2)} / 20</strong>
+              </div>
+              <div className="flex justify-between">
+                <span>Rang Trimestriel :</span>
+                <strong className="text-xs">{params.rangGen}</strong>
+              </div>
+              <div className="flex justify-between">
+                <span>Plus forte moyenne de la classe :</span>
+                <strong>{params.forteMoy} / 20</strong>
+              </div>
+              <div className="flex justify-between">
+                <span>Plus faible moyenne de la classe :</span>
+                <strong>{params.faibleMoy} / 20</strong>
+              </div>
             </div>
-            <div className="flex justify-between">
-              <span>Rang Trimestriel :</span>
-              <strong className="text-xs">{params.rangGen}</strong>
-            </div>
-            <div className="flex justify-between">
-              <span>Plus forte moyenne de la classe :</span>
-              <strong>{params.forteMoy} / 20</strong>
-            </div>
-            <div className="flex justify-between">
-              <span>Plus faible moyenne de la classe :</span>
-              <strong>{params.faibleMoy} / 20</strong>
-            </div>
-          </div>
 
-          <div className="border border-black p-2.5 bg-slate-50 space-y-1 text-[10.5px]">
-            <p className="font-extrabold uppercase underline mb-1">Bilan Annuel</p>
-            {params.trim === 'T3' ? (
-              <>
-                <div className="flex justify-between">
-                  <span>
-                    Moy. 1er Trim : <strong>{params.moyT1 || '-'}</strong>
-                  </span>
-                  <span>
-                    Moy. 2ème Trim : <strong>{params.moyT2 || '-'}</strong>
-                  </span>
-                  <span>
-                    Moy. 3ème Trim : <strong>{params.moyTrimestrielle.toFixed(2)}</strong>
-                  </span>
-                </div>
-                <div className="flex justify-between pt-0.5">
-                  <span>Moyenne Annuelle :</span>
-                  <strong>{params.moyAnn !== undefined ? `${params.moyAnn.toFixed(2)} / 20` : '-'}</strong>
-                </div>
-                <div className="flex justify-between">
-                  <span>Rang Annuel :</span>
-                  <strong>{params.rangAnn || '-'}</strong>
-                </div>
-                <div className="flex justify-between">
-                  <span>Forte / Faible moy. annuelle :</span>
-                  <strong>
-                    {params.forteMoyAnn || '-'} / {params.faibleMoyAnn || '-'}
-                  </strong>
-                </div>
-              </>
-            ) : (
-              <p className="text-slate-600 italic pt-2">
-                Le récapitulatif annuel complet est renseigné au 3ème Trimestre.
-              </p>
-            )}
-          </div>
-        </div>
-
-        <div className="grid grid-cols-12 border border-black mt-3 text-[10px]">
-          <div className="col-span-7 border-r border-black p-2">
-            <p className="font-extrabold uppercase underline mb-1.5">Décision du Conseil de Classe</p>
-            <div className="grid grid-cols-2 gap-y-1.5 gap-x-2">
-              {[
-                { key: 'tableauHonneur', label: "Tableau d'honneur" },
-                { key: 'encouragements', label: 'Encouragements' },
-                { key: 'felicitation', label: 'Félicitation' },
-                { key: 'blame', label: 'Blâme' },
-                { key: 'exclu', label: 'Exclu' },
-              ].map((item) => {
-                const checked = councilDecisions[item.key as keyof typeof councilDecisions];
-                return (
-                  <div key={item.key} className="flex items-center justify-between pr-2">
-                    <span>{item.label}</span>
-                    <span className="inline-flex items-center justify-center w-4 h-4 border border-black font-extrabold text-[10px]">
-                      {checked ? 'X' : ''}
+            <div className="border border-black p-2.5 bg-slate-50/80 space-y-1 text-[10.5px]">
+              <p className="font-extrabold uppercase underline mb-1">Bilan Annuel</p>
+              {params.trim === 'T3' ? (
+                <>
+                  <div className="flex justify-between">
+                    <span>
+                      Moy. 1er Trim : <strong>{params.moyT1 || '-'}</strong>
+                    </span>
+                    <span>
+                      Moy. 2ème Trim : <strong>{params.moyT2 || '-'}</strong>
+                    </span>
+                    <span>
+                      Moy. 3ème Trim : <strong>{params.moyTrimestrielle.toFixed(2)}</strong>
                     </span>
                   </div>
-                );
-              })}
+                  <div className="flex justify-between pt-0.5">
+                    <span>Moyenne Annuelle :</span>
+                    <strong>{params.moyAnn !== undefined ? `${params.moyAnn.toFixed(2)} / 20` : '-'}</strong>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>Rang Annuel :</span>
+                    <strong>{params.rangAnn || '-'}</strong>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>Forte / Faible moy. annuelle :</span>
+                    <strong>
+                      {params.forteMoyAnn || '-'} / {params.faibleMoyAnn || '-'}
+                    </strong>
+                  </div>
+                </>
+              ) : (
+                <p className="text-slate-600 italic pt-2">
+                  Le récapitulatif annuel complet est renseigné au 3ème Trimestre.
+                </p>
+              )}
             </div>
           </div>
 
-          <div className="col-span-5 p-2 flex flex-col justify-between">
-            <p className="font-extrabold text-center underline">Appréciation du Chef d&apos;Établissement</p>
-            <p className="text-center italic my-2 min-h-[48px] flex items-center justify-center font-semibold">
-              {autoChefApp}
-            </p>
-            <p className="text-right text-[9.5px] font-semibold">Signature &amp; Cachet</p>
+          <div className="grid grid-cols-12 border border-black mt-3 text-[10px] bg-white/80">
+            <div className="col-span-7 border-r border-black p-2">
+              <p className="font-extrabold uppercase underline mb-1.5">Décision du Conseil de Classe</p>
+              <div className="grid grid-cols-2 gap-y-1.5 gap-x-2">
+                {[
+                  { key: 'tableauHonneur', label: "Tableau d'honneur" },
+                  { key: 'encouragements', label: 'Encouragements' },
+                  { key: 'felicitation', label: 'Félicitation' },
+                  { key: 'blame', label: 'Blâme' },
+                  { key: 'exclu', label: 'Exclu' },
+                ].map((item) => {
+                  const checked = councilDecisions[item.key as keyof typeof councilDecisions];
+                  return (
+                    <div key={item.key} className="flex items-center justify-between pr-2">
+                      <span>{item.label}</span>
+                      <span className="inline-flex items-center justify-center w-4 h-4 border border-black font-extrabold text-[10px]">
+                        {checked ? 'X' : ''}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="col-span-5 p-2 flex flex-col justify-between">
+              <p className="font-extrabold text-center underline">Appréciation du Chef d&apos;Établissement</p>
+              <p className="text-center italic my-2 min-h-[48px] flex items-center justify-center font-semibold">
+                {autoChefApp}
+              </p>
+              <p className="text-right text-[9.5px] font-semibold">Signature &amp; Cachet</p>
+            </div>
           </div>
         </div>
       </div>
@@ -1764,16 +1857,21 @@ ${rec.discountAmount > 0 ? `Réduction (${rec.discountReason}) : -${Number(rec.d
 
   const subjects = filterSubjectsForClass(currentClass?.subjects || [], currentClass?.name);
   const classStudents = currentClass?.students || [];
+  const is1ereOrTle = isPremiereOrTerminaleClass(currentClass?.name);
 
   const perStudentSummaries = classStudents.map((st) => {
     const stGrades = st.id === selectedStudentId ? gradesMap : classAllGrades[st.id] || {};
+    const stManualCoefs = studentCoefsMap[st.id] || {};
     let sCoef = 0;
     let sMoyCoef = 0;
     const subjAverages: Record<string, number> = {};
 
     subjects.forEach((subj) => {
       const g = stGrades[subj.id] || { coefficient: 0, interrogation: 0, devoir1: 0, devoir2: 0 };
-      const coef = Number(g.coefficient) || 0;
+      const coef =
+        stManualCoefs[subj.id] !== undefined
+          ? Number(stManualCoefs[subj.id]) || 0
+          : Number(g.coefficient) || 0;
       const moyDev = (g.devoir1 + g.devoir2) / 2;
       const moyTrim = Number(((g.interrogation + 2 * moyDev) / 3).toFixed(2));
       subjAverages[subj.id] = moyTrim;
@@ -1794,7 +1892,10 @@ ${rec.discountAmount > 0 ? `Réduction (${rec.discountReason}) : -${Number(rec.d
       appreciation: '',
       status: 'DRAFT',
     };
-    const coef = Number(g.coefficient) || 0;
+    const coef =
+      studentCoefsMap[selectedStudentId]?.[s.id] !== undefined
+        ? Number(studentCoefsMap[selectedStudentId][s.id]) || 0
+        : Number(g.coefficient) || 0;
     const moyDev = (g.devoir1 + g.devoir2) / 2;
     const moyTrim = Number(((g.interrogation + 2 * moyDev) / 3).toFixed(2));
     const moyCoef = Number((moyTrim * coef).toFixed(2));
@@ -2357,7 +2458,7 @@ ${rec.discountAmount > 0 ? `Réduction (${rec.discountReason}) : -${Number(rec.d
           </div>
         )}
 
-        {/* ONGLET 2 : SAISIE DES NOTES & COEFFICIENTS */}
+        {/* ONGLET 2 : SAISIE DES NOTES & COEFFICIENTS PAR ÉLÈVE */}
         {activeTab === 'grades' && (
           <div className="bg-white p-4 md:p-6 rounded-xl shadow-sm border border-slate-200">
             <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
@@ -2366,8 +2467,9 @@ ${rec.discountAmount > 0 ? `Réduction (${rec.discountReason}) : -${Number(rec.d
                   Saisie des Notes &amp; Coefficients — {currentStudent?.lastName} {currentStudent?.firstName}
                 </h3>
                 <p className="text-xs text-slate-500">
-                  Saisissez le coefficient dans la case Coef puis cliquez sur Valider &amp; Verrouiller (LV1 et LV2
-                  inclus de la 2nde à la Tle).
+                  {is1ereOrTle
+                    ? 'Classe de 1ère / Terminale : saisissez librement le coefficient maîtrisé par cet élève pour chaque matière (ex. Anglais ou Espagnol : 2 ou 3).'
+                    : 'Saisissez le coefficient propre à cet élève dans la case Coef puis cliquez sur Valider & Verrouiller.'}
                 </p>
               </div>
               {isDirection && currentClass && (
@@ -2390,8 +2492,8 @@ ${rec.discountAmount > 0 ? `Réduction (${rec.discountReason}) : -${Number(rec.d
                   <thead>
                     <tr className="bg-slate-100 text-slate-700 uppercase border-b">
                       <th className="py-2 px-2">Discipline</th>
-                      <th className="py-2 px-2 text-center">Coef</th>
-                      <th className="py-2 px-2 text-center">Interro</th>
+                      <th className="py-2 px-2 text-center">Coef (Élève)</th>
+                      <th className="py-2 px-2 text-center">Moy. Interro</th>
                       <th className="py-2 px-2 text-center">Dev 1</th>
                       <th className="py-2 px-2 text-center">Dev 2</th>
                       <th className="py-2 px-2">Appréciation (Auto)</th>
@@ -2408,8 +2510,12 @@ ${rec.discountAmount > 0 ? `Réduction (${rec.discountReason}) : -${Number(rec.d
                         appreciation: '',
                         status: 'DRAFT',
                       };
+                      const currentCoef =
+                        studentCoefsMap[selectedStudentId]?.[subj.id] !== undefined
+                          ? Number(studentCoefsMap[selectedStudentId][subj.id]) || 0
+                          : Number(g.coefficient) || 0;
                       const isLocked = g.status === 'LOCKED' || g.status === 'VALIDATED';
-                      const readOnly = isLocked && !isDirection;
+                      const readOnlyGrades = isLocked && !isDirection;
 
                       return (
                         <tr key={subj.id} className={isLocked ? 'bg-slate-50' : ''}>
@@ -2420,7 +2526,7 @@ ${rec.discountAmount > 0 ? `Réduction (${rec.discountReason}) : -${Number(rec.d
                               step="0.5"
                               min="0"
                               placeholder="Coef"
-                              value={g.coefficient === 0 ? '' : g.coefficient}
+                              value={currentCoef === 0 ? '' : currentCoef}
                               onChange={(e) => updateLocalGrade(subj.id, 'coefficient', e.target.value)}
                               className="w-16 border border-amber-400 bg-white font-bold text-[#0f294a] rounded px-1.5 py-1 text-center"
                             />
@@ -2429,7 +2535,7 @@ ${rec.discountAmount > 0 ? `Réduction (${rec.discountReason}) : -${Number(rec.d
                             <input
                               type="number"
                               step="0.25"
-                              disabled={readOnly}
+                              disabled={readOnlyGrades}
                               value={g.interrogation}
                               onChange={(e) => updateLocalGrade(subj.id, 'interrogation', e.target.value)}
                               className="w-16 border rounded px-1 py-1 text-center disabled:bg-slate-200"
@@ -2439,7 +2545,7 @@ ${rec.discountAmount > 0 ? `Réduction (${rec.discountReason}) : -${Number(rec.d
                             <input
                               type="number"
                               step="0.25"
-                              disabled={readOnly}
+                              disabled={readOnlyGrades}
                               value={g.devoir1}
                               onChange={(e) => updateLocalGrade(subj.id, 'devoir1', e.target.value)}
                               className="w-16 border rounded px-1 py-1 text-center disabled:bg-slate-200"
@@ -2449,7 +2555,7 @@ ${rec.discountAmount > 0 ? `Réduction (${rec.discountReason}) : -${Number(rec.d
                             <input
                               type="number"
                               step="0.25"
-                              disabled={readOnly}
+                              disabled={readOnlyGrades}
                               value={g.devoir2}
                               onChange={(e) => updateLocalGrade(subj.id, 'devoir2', e.target.value)}
                               className="w-16 border rounded px-1 py-1 text-center disabled:bg-slate-200"
@@ -2458,7 +2564,7 @@ ${rec.discountAmount > 0 ? `Réduction (${rec.discountReason}) : -${Number(rec.d
                           <td className="py-2 px-2">
                             <input
                               type="text"
-                              disabled={readOnly}
+                              disabled={readOnlyGrades}
                               placeholder="Auto..."
                               value={g.appreciation}
                               onChange={(e) => updateLocalGrade(subj.id, 'appreciation', e.target.value)}
